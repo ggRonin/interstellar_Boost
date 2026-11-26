@@ -18,3 +18,8 @@ __pycache__/
 venv/
 .idea/
 .vscode/
+
+# кэш версий Chrome/Edge и пауза для отклонённых заданий
+browser_versions.json
+task_backoff.json
+Token.txt

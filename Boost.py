@@ -575,9 +575,15 @@ def run(codes_store):
 def _run_pool(tasks, describe):
     """tasks: [(fn, address)]; prints describe(result, address) as each one finishes."""
     total, done = len(tasks), 0
+    tasks = random.sample(tasks, len(tasks))   # a different order every run, not the file order
+
+    def spread(fn, n):   # the first wave starts spread over ~20 s, not all accounts in the same second
+        time.sleep(random.uniform(0, 20) if n < THREADS else random.uniform(0.5, 3))
+        return fn()
+
     ex = ThreadPoolExecutor(max_workers=THREADS)
     try:
-        futs = {ex.submit(fn): addr for fn, addr in tasks}
+        futs = {ex.submit(spread, fn, n): addr for n, (fn, addr) in enumerate(tasks)}
         for fut in as_completed(futs):
             done += 1
             addr = futs[fut]

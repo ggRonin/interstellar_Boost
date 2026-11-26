@@ -58,6 +58,10 @@ FIRST_CRATE_SLUG = "open-first-crate"
 PARTNERS_ENDPOINT = f"{config.API_BASE}/partners/campaigns/"
 PARTNER_LIST_TTL = 600     # s: the campaign list is the same for everyone — fetched once per 10 min, not per wallet
 PARTNER_GAP = (1.0, 2.5)   # s between partner POSTs (task claims, open), like a person clicking
+STEP_GAP = (1.5, 6.0)      # s between the steps of one account (check-in -> quests -> badges -> partners), like a person
+START_SPREAD = 20.0        # s: the first wave of accounts starts spread over this window, not all in the same second
+TASK_BACKOFF_DAYS = 3      # a task the site refused (VERIFICATION_NOT_MET) is not claimed again for N days
+TASK_BACKOFF_FILE = "task_backoff.json"
 
 PROXY_FAIL_EXCEPTIONS = (
     requests.exceptions.ProxyError,
@@ -350,6 +354,55 @@ def _claim(session, act, state, entry_id):
     return ok, d
 
 
+class TaskBackoff:
+    """TASK_BACKOFF_FILE: {address: {task: retry-after unix time}} — tasks the site refused for this account
+    (not a member / not following). Not claimed again until then: no daily repeat of a request that fails."""
+
+    def __init__(self, path):
+        self.path, self.lock = path, threading.Lock()
+        try:
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
+        except (OSError, ValueError):
+            self.data = {}
+
+    def blocked(self, addr, task):
+        return self.data.get(addr.lower(), {}).get(task, 0) > time.time()
+
+    def hold(self, addr, task):
+        with self.lock:
+            self.data.setdefault(addr.lower(), {})[task] = time.time() + TASK_BACKOFF_DAYS * 86400
+            now = time.time()
+            self.data = {a: {t: u for t, u in d.items() if u > now} for a, d in self.data.items()}
+            self.data = {a: d for a, d in self.data.items() if d}
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, indent=1)
+            os.replace(tmp, self.path)
+
+
+backoff = TaskBackoff(TASK_BACKOFF_FILE)
+REFUSED = ("VERIFICATION_NOT_MET",)
+
+
+def linked_socials(session):
+    """Providers linked to the account (telegram / x / discord), from /auth/me/."""
+    d = session.get(config.ME_ENDPOINT, timeout=config.API_TIMEOUT).json().get("data") or {}
+    return {(x.get("provider") or "").lower() for x in d.get("social_links") or []}
+
+
+def needs_social(disp, linked):
+    """The linked account a task checks (member_check / requires), if it is not linked — else None."""
+    for need in (disp.get("member_check"), disp.get("requires")):
+        if need and str(need).lower() not in linked:
+            return str(need)
+    return None
+
+
+def step_pause():
+    time.sleep(random.uniform(*STEP_GAP))
+
+
 def do_quests(session):
     """Разовые задания-ссылки (follow-x, join-discord, ...) + «открыть первый сундук».
 
@@ -360,6 +413,7 @@ def do_quests(session):
     acts = session.get(ACTIVITIES_ENDPOINT, timeout=config.API_TIMEOUT).json().get("data") or {}
     acts = acts.get("activities") or []
     entries, crates_opened = _entries(session)
+    linked = None
 
     done, failed, first_crate = [], [], None
     for act in acts:
@@ -369,7 +423,10 @@ def do_quests(session):
         if state == "done":
             continue
         if disp.get("verify") == "link" or state == "pending":
-            pass
+            if disp.get("member_check") or disp.get("requires"):
+                linked = linked_socials(session) if linked is None else linked
+                if needs_social(disp, linked):
+                    continue   # the site checks a linked social account that this wallet does not have
         elif slug == FIRST_CRATE_SLUG:
             if crates_opened < max(_to_int(disp.get("threshold"), 1), 1):
                 ok, d = _post(session, DAILY_OPEN_ENDPOINT)
@@ -429,6 +486,8 @@ def partner_crates(session):
                        timeout=config.API_TIMEOUT).json().get("data") or {}
     mine = {m.get("slug"): m for m in (mine.get("campaigns") or [])}
     out = []
+    linked = None
+    addr = getattr(session, "address", "") or ""
     for c in live:
         slug, name = c.get("slug"), (c.get("partner") or {}).get("name") or c.get("title") or c.get("slug")
         m = mine.get(slug) or {}
@@ -447,11 +506,23 @@ def partner_crates(session):
                 if state != "pending" and disp.get("verify") != "link":
                     failed.append(f"{t.get('title')}: needs {disp.get('verify')}")   # post / social / email: not ours
                     continue
+                if disp.get("member_check") or disp.get("requires"):
+                    linked = linked_socials(session) if linked is None else linked
+                    need = needs_social(disp, linked)
+                    if need:   # the site checks membership through a linked account this wallet does not have
+                        failed.append(f"{t.get('title')}: needs linked {need}")
+                        continue
+                task_key = f"{slug}/{t.get('id')}"
+                if addr and backoff.blocked(addr, task_key):
+                    failed.append(f"{t.get('title')}: refused earlier, retry after {TASK_BACKOFF_DAYS}d")
+                    continue
                 complete = True if state == "pending" else bool(a.get("is_zero_entry") and not disp.get("member_check"))
                 ok, d = _partner_post(session, f"{PARTNERS_ENDPOINT}{slug}/tasks/{t.get('id')}/claim/",
                                       {"complete": complete})
                 if not ok:
                     failed.append(f"{t.get('title')}: {d}")
+                    if addr and d in REFUSED:
+                        backoff.hold(addr, task_key)
             m = next((x for x in (session.get(f"{PARTNERS_ENDPOINT}me/", timeout=config.API_TIMEOUT)
                                   .json().get("data") or {}).get("campaigns") or [] if x.get("slug") == slug), {})
         if not m.get("unlocked"):
@@ -551,6 +622,7 @@ def process(idx, proxy, seed, address, token, pool, results, store):
         return {"address": address, "ok": True, "skipped": True}
 
     last_error = None
+    time.sleep(random.uniform(0, START_SPREAD) if idx < config.NUM_THREADS else random.uniform(0.5, 3))
     for attempt in range(1, config.MAX_PROXY_ATTEMPTS + 1):
         if not proxy or proxy.strip().lower() == "noproxy":
             proxy = pool.take()
@@ -571,9 +643,14 @@ def process(idx, proxy, seed, address, token, pool, results, store):
                 user, via, created = r["user"], "login", r.get("created")
             token = siwe.cookie_string()
             store.update(address, proxy, token)
+            siwe.session.address = siwe.address   # partner_crates: per-account task backoff
+            step_pause()
             checkin = daily_checkin(siwe.session) if config.CHECKIN else None
+            step_pause()
             quests = do_quests(siwe.session) if config.QUESTS else None
             badges = mint_badges(siwe.session) if config.BADGES else None
+            if getattr(config, "PARTNER_CRATES", 1):
+                step_pause()
             partners = partner_crates(siwe.session) if getattr(config, "PARTNER_CRATES", 1) else None
             chest = open_chests(siwe.session, config.OPEN_BOX) if config.OPEN_BOX > 0 else None
             rec = {
@@ -671,6 +748,7 @@ def run(store, source):
     results = Results(RESULTS_FILE)
 
     todo = [w for w in wallets if not results.is_done(w[3])]
+    random.shuffle(todo)   # a different order every run, not the file order
     with_token = sum(1 for w in todo if w[4])
     print(f"[*] {len(wallets)} accounts in {source} ({with_token} with saved session)")
     print(f"[*] {len(todo)} to process -> results in {RESULTS_FILE}")
@@ -680,8 +758,8 @@ def run(store, source):
     wins = []   # partner-crate token prizes of this run (they need an email on the site within 48 h)
     ex = ThreadPoolExecutor(max_workers=config.NUM_THREADS)
     try:
-        futs = {ex.submit(process, i, p, s, a, t, pool, results, store): a
-                for (i, p, s, a, t) in todo}
+        futs = {ex.submit(process, n, p, s, a, t, pool, results, store): a
+                for n, (i, p, s, a, t) in enumerate(todo)}
         for fut in as_completed(futs):
             addr = futs[fut]
             done += 1

@@ -75,6 +75,11 @@ function solveHashwx(hx, { c, d, n }) {
 async function main() {
   // stdin читаем синхронно: с открытым потоком stdin onload в vm-контексте не доходит до конца
   const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  // часовой пояс прокси: Node на Windows не берёт TZ из окружения при старте, но применяет его на лету
+  // (Intl и Date — и в vm-контексте instrumentation тоже)
+  if (input.env && typeof input.env.timeZone === 'string' && /^[A-Za-z_]+(\/[A-Za-z0-9_+\-]+)*$/.test(input.env.timeZone)) {
+    process.env.TZ = input.env.timeZone;
+  }
   const challenges = input.challenges;
   if (!Array.isArray(challenges)) throw new Error('challenges: ждали массив');
 

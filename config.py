@@ -29,9 +29,19 @@ CAP_SOLVE_TIMEOUT = 90       # с, на одно решение
 CAP_ATTEMPTS = 2             # сколько раз пробовать получить токен
 
 # TLS/HTTP2-отпечаток настоящего Chrome (curl_cffi): JA4 t13d1516h2 вместо питоновского t13d1812h1.
-# Самый новый профиль Chrome в curl_cffi; у Chrome TLS от версии к версии не меняется, поэтому
-# User-Agent может быть новее профиля.
-IMPERSONATE = "chrome150"
+# Берётся самый новый профиль Chrome (Windows) из установленной версии curl_cffi — после обновления пакета
+# подхватится сам. У Chrome TLS от версии к версии почти не меняется, поэтому User-Agent может быть новее профиля.
+def _newest_chrome_profile(fallback="chrome150"):
+    import re
+    try:
+        from curl_cffi.requests import BrowserType
+        found = [(int(m.group(1)), b.value) for b in BrowserType if (m := re.fullmatch(r"chrome(\d+)", b.value))]
+        return max(found)[1] if found else fallback
+    except Exception:
+        return fallback
+
+
+IMPERSONATE = _newest_chrome_profile()
 
 # Версия Chrome в User-Agent считается от даты: известный релиз + новая major каждые 4 недели.
 CHROME_RELEASE = (144, "2026-01-13")

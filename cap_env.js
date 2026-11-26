@@ -12,6 +12,8 @@
 //    повторяют семантику браузера.
 'use strict';
 const vm = require('vm');
+const zlib = require('zlib');
+const crypto = require('crypto');
 
 // Ширина строки-образца при 72px (Chromium, Windows): неизвестный шрифт = шрифт по умолчанию (Times New Roman)
 const FONT_WIDTHS = {
@@ -21,9 +23,21 @@ const FONT_WIDTHS = {
 };
 const DEFAULT_FONT_WIDTH = 1156.97;
 
+// Значения по умолчанию; у каждого аккаунта свои (fingerprint.py -> cap.py -> env). Замерены в Chromium 158
+// на Windows в той же обстановке, что у виджета: sandbox-iframe 1x1 px за краем экрана.
 const DEFAULT_ENV = {
   userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
   brands: [['Chromium', '146'], ['Not-A.Brand', '24'], ['Google Chrome', '146']],
+  fullVersion: null, chromiumFullVersion: null,   // null -> "<major>.0.0.0"
+  platformVersion: '19.0.0',
+  dpr: 1,
+  iframe: [1, 1],            // innerWidth/innerHeight самого iframe капчи (1x1 px)
+  fontWidths: null,          // null -> FONT_WIDTHS
+  emoji: [175.75, 85],       // «😀👍🏽» при 64px (Segoe UI Emoji)
+  gpuVendor: 'intel', gpuArch: 'gen-12lp',
+  voices: [22, 19],          // [всего, из них Google] — Chrome: голоса Windows + 19 сетевых Google
+  activeText: 'rgb(0, 102, 204)',
+  timeZone: null,
   platform: 'Win32',
   uaPlatform: 'Windows',
   language: 'en-US',
@@ -34,13 +48,13 @@ const DEFAULT_ENV = {
   avail: [1920, 1032],
   outer: [1920, 1032],
   inner: [1920, 945],
-  webglVendor: 'WebKit',
-  webglRenderer: 'WebKit WebGL',
+  webglVendor: 'Google Inc. (Intel)',
+  webglRenderer: 'ANGLE (Intel, Intel(R) UHD Graphics (0x00009A68) Direct3D11 vs_5_0 ps_5_0, D3D11)',
 };
 
 // Исполняется внутри контекста. Ничего лишнего в глобальную область не оставляет:
 // всё внутреннее живёт в замыкании, наружу — только имена, которые есть в Chrome.
-const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWidth) {
+const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWidth, host) {
   const G = globalThis;
   const S = new WeakMap();            // внутреннее состояние объектов
   const st = o => S.get(o);
@@ -65,12 +79,18 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
     dispatchEvent(ev) {
       const s = st(this); if (!s) return true;
       for (const fn of (s.listeners[ev.type] || []).slice()) fn.call(this, ev);
+      const h = this['on' + ev.type];
+      if (typeof h === 'function') h.call(this, ev);
       return true;
     }
   }
+  const TRUSTED = new WeakSet();   // события от «браузера» (load), а не созданные скриптом
+  const isTrustedGet = nativeThis(function () { return TRUSTED.has(this); });
   class Event {
     constructor(type, init) {
       def(this, '_t', String(type)); def(this, '_ts', timers.now()); this.bubbles = !!(init && init.bubbles);
+      // в Chrome isTrusted — собственное неизменяемое свойство события ([LegacyUnforgeable])
+      Object.defineProperty(this, 'isTrusted', { get: isTrustedGet, enumerable: true, configurable: false });
     }
     get type() { return this._t; }
   }
@@ -81,6 +101,10 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
   // performance — экземпляр Performance, now() в прототипе (Reflect.apply(Performance.prototype.now, performance, []))
   class Performance {}
   def(Performance.prototype, 'now', native(() => timers.now()));
+  // srcdoc-iframe: записи навигации нет
+  def(Performance.prototype, 'getEntriesByType', native(function getEntriesByType() { return []; }));
+  def(Performance.prototype, 'getEntriesByName', native(function getEntriesByName() { return []; }));
+  def(Performance.prototype, 'getEntries', native(function getEntries() { return []; }));
   const performance = Object.create(Performance.prototype);
   const timeOrigin = Date.now();
   Object.defineProperty(Performance.prototype, 'timeOrigin', { get: nativeThis(() => timeOrigin), configurable: true, enumerable: true });
@@ -158,10 +182,15 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
     remove() { const p = st(this).parent; if (p) p.removeChild(this); }
     getBoundingClientRect() {
       let w = 0, h = 0;
-      if (st(this).tag === 'SPAN' && this.textContent) {
-        const fam = String(this.style.fontFamily || '').trim();
-        w = fam in fontWidths ? fontWidths[fam] : defaultFontWidth;
-        h = 83;
+      const text = this.textContent;
+      if (st(this).tag === 'SPAN' && text) {
+        if (/[\uD800-\uDFFF]/.test(text)) {   // эмодзи: Segoe UI Emoji
+          w = E.emoji[0]; h = E.emoji[1];
+        } else {
+          const fam = String(this.style.fontFamily || '').trim();
+          w = Object.prototype.hasOwnProperty.call(fontWidths, fam) ? fontWidths[fam] : defaultFontWidth;
+          h = 83;
+        }
       }
       return { x: 0, y: 0, left: 0, top: 0, width: w, height: h, right: w, bottom: h };
     }
@@ -175,31 +204,246 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
   class HTMLScriptElement extends HTMLElement {}
   class HTMLIFrameElement extends HTMLElement {}
   class HTMLUnknownElement extends HTMLElement {}
+  class HTMLMediaElement extends HTMLElement {}
+  class HTMLAudioElement extends HTMLMediaElement {}
+  class HTMLVideoElement extends HTMLMediaElement {}
+  def(HTMLMediaElement.prototype, 'canPlayType', native(function canPlayType(t) {
+    return /^(audio\/(mpeg|mp4|ogg|wav|webm)|video\/(mp4|webm|ogg))/.test(String(t)) ? 'maybe' : '';
+  }));
+  // невидимый iframe без загруженного документа: contentWindow недоступен
+  Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow',
+    { get: native(function () { return null; }), configurable: true, enumerable: true });
 
+  // ── style / getComputedStyle / matchMedia ───────────────────────────────
+  class CSSStyleDeclaration {}
+  const camel = k => String(k).trim().replace(/^-+/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  const kebab = k => k.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
+  def(CSSStyleDeclaration.prototype, 'setProperty', nativeThis(function setProperty(k, v) {
+    if (v === null || v === '') delete this[camel(k)]; else this[camel(k)] = String(v);
+  }));
+  def(CSSStyleDeclaration.prototype, 'getPropertyValue', nativeThis(function getPropertyValue(k) {
+    const v = this[camel(k)]; return typeof v === 'string' ? v : '';
+  }));
+  def(CSSStyleDeclaration.prototype, 'removeProperty', nativeThis(function removeProperty(k) {
+    const v = this[camel(k)]; delete this[camel(k)]; return typeof v === 'string' ? v : '';
+  }));
+  Object.defineProperty(CSSStyleDeclaration.prototype, 'cssText', {
+    get: nativeThis(function () { return Object.keys(this).map(k => kebab(k) + ': ' + this[k] + ';').join(' '); }),
+    set: nativeThis(function (v) {
+      for (const k of Object.keys(this)) delete this[k];
+      for (const part of String(v).split(';')) {
+        const i = part.indexOf(':');
+        if (i > 0) this[camel(part.slice(0, i))] = part.slice(i + 1).trim();
+      }
+    }),
+    configurable: true, enumerable: true });
+  const newStyle = () => Object.create(CSSStyleDeclaration.prototype);
+  const getComputedStyle = native(function getComputedStyle(el) {
+    const cs = newStyle(), own = (el && el.style) || {};
+    const c = String(own.color || '').trim().toLowerCase();
+    cs.color = c === 'activetext' ? E.activeText : c === 'red' ? 'rgb(255, 0, 0)' : 'rgb(0, 0, 0)';
+    cs.display = String(own.display || 'block');
+    cs.fontFamily = String(own.fontFamily || '"Times New Roman"');
+    return cs;
+  });
+  const MEDIA_TRUE = /\((prefers-color-scheme:\s*light|hover:\s*hover|pointer:\s*fine|any-pointer:\s*fine|any-hover:\s*hover|color|min-width:\s*0(px)?)\)/;
+  const matchMedia = native(function matchMedia(q) {
+    q = String(q);
+    return { media: q, matches: MEDIA_TRUE.test(q), onchange: null,
+             addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} };
+  });
+
+  // ── WebGL: Chrome на Windows рисует через ANGLE/Direct3D11 ──────────────
   class WebGLRenderingContext {
     get canvas() { return st(this).canvas; }
   }
-  const GL = { VENDOR: 0x1F00, RENDERER: 0x1F01, VERSION: 0x1F02 };
+  class WebGLShader {}
+  class WebGLDebugRendererInfo {}
+  class WebGLDebugShaders {}
+  class WebGLLoseContext {}
+  const GL = { VENDOR: 0x1F00, RENDERER: 0x1F01, VERSION: 0x1F02, SHADING_LANGUAGE_VERSION: 0x8B8C,
+               VERTEX_SHADER: 0x8B31, FRAGMENT_SHADER: 0x8B30, COMPILE_STATUS: 0x8B81, MAX_TEXTURE_SIZE: 0x0D33,
+               MAX_RENDERBUFFER_SIZE: 0x84E8, MAX_VIEWPORT_DIMS: 0x0D3A };
   for (const [k, v] of Object.entries(GL)) {
     Object.defineProperty(WebGLRenderingContext, k, { value: v, enumerable: true });
     Object.defineProperty(WebGLRenderingContext.prototype, k, { value: v, enumerable: true });
   }
+  for (const [k, v] of [['UNMASKED_VENDOR_WEBGL', 0x9245], ['UNMASKED_RENDERER_WEBGL', 0x9246]]) {
+    Object.defineProperty(WebGLDebugRendererInfo, k, { value: v, enumerable: true });
+    Object.defineProperty(WebGLDebugRendererInfo.prototype, k, { value: v, enumerable: true });
+  }
   def(WebGLRenderingContext.prototype, 'getParameter', native(function getParameter(p) {
-    if (p === GL.VENDOR) return E.webglVendor;
-    if (p === GL.RENDERER) return E.webglRenderer;
-    if (p === GL.VERSION) return 'WebGL 1.0 (OpenGL ES 2.0 Chromium)';
-    return null;
+    switch (p) {
+      case GL.VENDOR: return 'WebKit';
+      case GL.RENDERER: return 'WebKit WebGL';
+      case GL.VERSION: return 'WebGL 1.0 (OpenGL ES 2.0 Chromium)';
+      case GL.SHADING_LANGUAGE_VERSION: return 'WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)';
+      case 0x9245: return E.webglVendor;
+      case 0x9246: return E.webglRenderer;
+      case GL.MAX_TEXTURE_SIZE: case GL.MAX_RENDERBUFFER_SIZE: return 16384;
+      case GL.MAX_VIEWPORT_DIMS: return new Int32Array([32767, 32767]);
+      default: return null;
+    }
   }));
-  def(WebGLRenderingContext.prototype, 'getExtension', native(function getExtension() { return null; }));
-  def(WebGLRenderingContext.prototype, 'getSupportedExtensions', native(function getSupportedExtensions() { return []; }));
+  // перевод шейдера ANGLE для D3D11 (HLSL) — по нему скрипт отличает Windows / Mac / Linux
+  const HLSL = 'struct VS_OUTPUT\n{\n    float4 dx_Position : SV_Position;\n    float4 gl_Position : TEXCOORD0;\n};\n\n' +
+    'static float4 _p = {0, 0, 0, 0};\nstatic float4 gl_Position = float4(0, 0, 0, 0);\n\n' +
+    'cbuffer DriverConstants : register(b1)\n{\n    float4 dx_ViewAdjust : packoffset(c1);\n    float2 dx_ViewCoords : packoffset(c2);\n' +
+    '    float2 dx_ViewScale  : packoffset(c3);\n    float clipControlOrigin : packoffset(c3.z);\n    float clipControlZeroToOne : packoffset(c3.w);\n};\n\n' +
+    '@@ VERTEX ATTRIBUTES @@\n\nVS_OUTPUT generateOutput(VS_INPUT input)\n{\n    VS_OUTPUT output;\n    output.gl_Position = gl_Position;\n' +
+    '    output.dx_Position.x = gl_Position.x;\n    output.dx_Position.y = clipControlOrigin * gl_Position.y;\n' +
+    '    if (clipControlZeroToOne)\n    {\n        output.dx_Position.z = gl_Position.z;\n    } else {\n' +
+    '        output.dx_Position.z = (gl_Position.z + gl_Position.w) * 0.5;\n    }\n    output.dx_Position.w = gl_Position.w;\n\n    return output;\n}\n\n' +
+    'VS_OUTPUT main(VS_INPUT input){\n    initAttributes(input);\n\n(gl_Position = _p);\n\n    return generateOutput(input);\n}\n';
+  def(WebGLDebugShaders.prototype, 'getTranslatedShaderSource', native(function getTranslatedShaderSource(sh) {
+    return sh && st(sh) && st(sh).compiled ? HLSL : '';
+  }));
+  def(WebGLLoseContext.prototype, 'loseContext', native(function loseContext() {}));
+  def(WebGLLoseContext.prototype, 'restoreContext', native(function restoreContext() {}));
+  const GL_EXT = ['ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_clip_control', 'EXT_color_buffer_half_float',
+    'EXT_depth_clamp', 'EXT_disjoint_timer_query', 'EXT_float_blend', 'EXT_frag_depth', 'EXT_polygon_offset_clamp',
+    'EXT_shader_texture_lod', 'EXT_texture_compression_bptc', 'EXT_texture_compression_rgtc',
+    'EXT_texture_filter_anisotropic', 'EXT_texture_mirror_clamp_to_edge', 'EXT_sRGB', 'KHR_parallel_shader_compile',
+    'OES_element_index_uint', 'OES_fbo_render_mipmap', 'OES_standard_derivatives', 'OES_texture_float',
+    'OES_texture_float_linear', 'OES_texture_half_float', 'OES_texture_half_float_linear', 'OES_vertex_array_object',
+    'WEBGL_blend_func_extended', 'WEBGL_color_buffer_float', 'WEBGL_compressed_texture_s3tc',
+    'WEBGL_compressed_texture_s3tc_srgb', 'WEBGL_debug_renderer_info', 'WEBGL_debug_shaders', 'WEBGL_depth_texture',
+    'WEBGL_draw_buffers', 'WEBGL_lose_context', 'WEBGL_multi_draw', 'WEBGL_polygon_mode'];
+  const extCache = {};
+  def(WebGLRenderingContext.prototype, 'getExtension', native(function getExtension(name) {
+    name = String(name);
+    if (!GL_EXT.includes(name)) return null;
+    if (!extCache[name]) {
+      extCache[name] = name === 'WEBGL_debug_renderer_info' ? Object.create(WebGLDebugRendererInfo.prototype)
+        : name === 'WEBGL_debug_shaders' ? Object.create(WebGLDebugShaders.prototype)
+        : name === 'WEBGL_lose_context' ? Object.create(WebGLLoseContext.prototype) : {};
+    }
+    return extCache[name];
+  }));
+  def(WebGLRenderingContext.prototype, 'getSupportedExtensions', native(function getSupportedExtensions() { return GL_EXT.slice(); }));
+  def(WebGLRenderingContext.prototype, 'createShader', native(function createShader(type) {
+    const sh = Object.create(WebGLShader.prototype); S.set(sh, { type, src: '', compiled: false }); return sh;
+  }));
+  def(WebGLRenderingContext.prototype, 'shaderSource', native(function shaderSource(sh, src) { if (sh && st(sh)) st(sh).src = String(src); }));
+  def(WebGLRenderingContext.prototype, 'compileShader', native(function compileShader(sh) { if (sh && st(sh)) st(sh).compiled = true; }));
+  def(WebGLRenderingContext.prototype, 'getShaderParameter', native(function getShaderParameter(sh, p) { return p === GL.COMPILE_STATUS ? true : null; }));
+  def(WebGLRenderingContext.prototype, 'deleteShader', native(function deleteShader() {}));
+  def(WebGLRenderingContext.prototype, 'isContextLost', native(function isContextLost() { return false; }));
+  const newGL = (canvas) => { const c = Object.create(WebGLRenderingContext.prototype); S.set(c, { canvas }); return c; };
+
+  // ── Canvas 2D: настоящий буфер пикселей и PNG (как toDataURL в Chrome) ──
   class CanvasRenderingContext2D {}
-  def(CanvasRenderingContext2D.prototype, 'getImageData', native(function getImageData() { return { data: new Uint8ClampedArray(4) }; }));
-  def(CanvasRenderingContext2D.prototype, 'fillText', native(function fillText() {}));
-  def(CanvasRenderingContext2D.prototype, 'fillRect', native(function fillRect() {}));
-  def(CanvasRenderingContext2D.prototype, 'measureText', native(function measureText() { return { width: 0 }; }));
+  class ImageData {}
+  class TextMetrics {}
+  const NAMED = { black: [0, 0, 0], white: [255, 255, 255], red: [255, 0, 0], green: [0, 128, 0], blue: [0, 0, 255] };
+  function parseColor(v) {
+    v = String(v).trim().toLowerCase();
+    let m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/.exec(v);
+    const cl = x => Math.max(0, Math.min(255, Math.round(+x)));
+    if (m) return [cl(m[1]), cl(m[2]), cl(m[3]), m[4] === undefined ? 255 : cl(+m[4] * 255)];
+    m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(v);
+    if (m) {
+      const h = m[1].length === 3 ? m[1].split('').map(c => c + c).join('') : m[1];
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), 255];
+    }
+    return NAMED[v] ? [...NAMED[v], 255] : null;
+  }
+  const hex2 = n => n.toString(16).padStart(2, '0');
+  function surface(ctx) {
+    const s = st(ctx), el = s.canvas, w = Math.max(0, el.width | 0), h = Math.max(0, el.height | 0);
+    if (!s.buf || s.w !== w || s.h !== h) { s.buf = new Uint8ClampedArray(w * h * 4); s.w = w; s.h = h; }
+    return s;
+  }
+  function blend(s, x, y, c, a) {   // source-over; a — покрытие пикселя 0..1
+    if (x < 0 || y < 0 || x >= s.w || y >= s.h || a <= 0) return;
+    const i = (y * s.w + x) * 4, sa = (c[3] / 255) * a, da = s.buf[i + 3] / 255, oa = sa + da * (1 - sa);
+    if (oa <= 0) return;
+    for (let k = 0; k < 3; k++) s.buf[i + k] = Math.round((c[k] * sa + s.buf[i + k] * da * (1 - sa)) / oa);
+    s.buf[i + 3] = Math.round(oa * 255);
+  }
+  const fontPx = f => { const m = /([\d.]+)px/.exec(String(f)); return m ? +m[1] : 10; };
+  // ширина символа и «растр» глифа — детерминированно от символа, шрифта и видеокарты: у разных машин
+  // сглаживание разное, у одного аккаунта — всегда одинаковое
+  const glyphW = (ch, px) => px * (/[il.,:;'|!]/.test(ch) ? 0.28 : /[mwMW@]/.test(ch) ? 0.83 : /[A-Z0-9]/.test(ch) ? 0.61 : 0.52);
+  def(CanvasRenderingContext2D.prototype, 'fillRect', nativeThis(function fillRect(x, y, w, h) {
+    const s = surface(this), c = parseColor(s.fill) || [0, 0, 0, 255];
+    const x0 = Math.round(+x), y0 = Math.round(+y), x1 = Math.round(+x + +w), y1 = Math.round(+y + +h);
+    for (let yy = Math.min(y0, y1); yy < Math.max(y0, y1); yy++)
+      for (let xx = Math.min(x0, x1); xx < Math.max(x0, x1); xx++) blend(s, xx, yy, c, 1);
+  }));
+  def(CanvasRenderingContext2D.prototype, 'clearRect', nativeThis(function clearRect(x, y, w, h) {
+    const s = surface(this);
+    for (let yy = Math.max(0, y | 0); yy < Math.min(s.h, (y + h) | 0); yy++)
+      for (let xx = Math.max(0, x | 0); xx < Math.min(s.w, (x + w) | 0); xx++) s.buf.fill(0, (yy * s.w + xx) * 4, (yy * s.w + xx) * 4 + 4);
+  }));
+  def(CanvasRenderingContext2D.prototype, 'fillText', nativeThis(function fillText(text, x, y) {
+    const s = surface(this), c = parseColor(s.fill) || [0, 0, 0, 255], px = fontPx(s.font);
+    let pen = +x;
+    for (const ch of String(text)) {
+      const gw = glyphW(ch, px), asc = Math.round(px * (/[a-z]/.test(ch) && !/[bdfhklt]/.test(ch) ? 0.53 : 0.72));
+      const seed = host.hash(ch + '|' + s.font + '|' + E.webglRenderer);
+      if (ch.trim()) {
+        const desc = Math.round(px * (/[gjpqy]/.test(ch) ? 0.21 : 0));
+        for (let gy = -asc; gy < desc; gy++)
+          for (let gx = 0; gx < Math.ceil(gw) - 1; gx++) {
+            const h = host.hash(seed + ':' + gx + ':' + gy) % 256;
+            // штрихи глифа + полупрозрачная кайма сглаживания
+            const a = h < 60 ? 1 : h < 205 ? (h - 60) / 145 : 0;
+            if (a > 0) blend(s, Math.floor(pen) + gx, Math.round(+y) + gy, c, a);
+          }
+      }
+      pen += gw;
+    }
+  }));
+  def(CanvasRenderingContext2D.prototype, 'measureText', nativeThis(function measureText(text) {
+    const s = surface(this), px = fontPx(s.font), m = Object.create(TextMetrics.prototype);
+    let w = 0; for (const ch of String(text)) w += glyphW(ch, px);
+    def(m, 'width', w); def(m, 'actualBoundingBoxAscent', px * 0.72); def(m, 'actualBoundingBoxDescent', px * 0.21);
+    return m;
+  }));
+  def(CanvasRenderingContext2D.prototype, 'getImageData', nativeThis(function getImageData(sx, sy, sw, sh) {
+    const s = surface(this), w = Math.max(1, sw | 0), h = Math.max(1, sh | 0), out = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const X = (sx | 0) + x, Y = (sy | 0) + y;
+      if (X >= 0 && Y >= 0 && X < s.w && Y < s.h) out.set(s.buf.subarray((Y * s.w + X) * 4, (Y * s.w + X) * 4 + 4), (y * w + x) * 4);
+    }
+    const d = Object.create(ImageData.prototype);
+    def(d, 'data', out); def(d, 'width', w); def(d, 'height', h); def(d, 'colorSpace', 'srgb');
+    return d;
+  }));
+  const normFill = v => {
+    const c = parseColor(v);
+    if (!c) return null;
+    return c[3] === 255 ? '#' + hex2(c[0]) + hex2(c[1]) + hex2(c[2])
+      : 'rgba(' + c[0] + ', ' + c[1] + ', ' + c[2] + ', ' + +(c[3] / 255).toFixed(3) + ')';
+  };
+  for (const [k, key, init, norm] of [['fillStyle', 'fill', '#000000', normFill], ['strokeStyle', 'stroke', '#000000', normFill],
+    ['font', 'font', '10px sans-serif', v => String(v)], ['textBaseline', 'baseline', 'alphabetic', v => String(v)],
+    ['globalAlpha', 'alpha', 1, v => +v]]) {
+    Object.defineProperty(CanvasRenderingContext2D.prototype, k, {
+      get: nativeThis(function () { const s = st(this); return s && (key + '$') in s ? s[key + '$'] : init; }),
+      set: nativeThis(function (v) { const s = st(this), n = norm(v); if (s && n !== null) { s[key] = String(v); s[key + '$'] = n; } }),
+      configurable: true, enumerable: true });
+  }
+  for (const k of ['beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'rect', 'fill', 'stroke', 'save', 'restore',
+                   'translate', 'rotate', 'scale', 'setTransform', 'strokeText', 'drawImage', 'clip'])
+    def(CanvasRenderingContext2D.prototype, k, native(function () {}));
   class HTMLCanvasElement extends HTMLElement {}
   def(HTMLCanvasElement.prototype, 'getContext', native(function getContext() { return null; }));
-  def(HTMLCanvasElement.prototype, 'toDataURL', native(function toDataURL() { return 'data:,'; }));
+  def(HTMLCanvasElement.prototype, 'toDataURL', nativeThis(function toDataURL() {
+    const ctx = st(this) && st(this).c2d, w = this.width | 0, h = this.height | 0;
+    if (!w || !h) return 'data:,';
+    const s = ctx ? surface(ctx) : { w, h, buf: new Uint8ClampedArray(w * h * 4) };
+    return 'data:image/png;base64,' + host.png(s.w, s.h, s.buf);
+  }));
+  class OffscreenCanvas {
+    constructor(w, h) { S.set(this, { w: w | 0, h: h | 0 }); }
+    get width() { return st(this).w; }
+    get height() { return st(this).h; }
+  }
+  def(OffscreenCanvas.prototype, 'getContext', nativeThis(function getContext(kind) {
+    return /^(experimental-)?webgl$/.test(String(kind)) ? (st(this).gl ||= newGL(this)) : null;
+  }));
 
   const TAGS = { DIV: HTMLDivElement, SPAN: HTMLSpanElement, CANVAS: HTMLCanvasElement, BODY: HTMLBodyElement,
                  HEAD: HTMLHeadElement, HTML: HTMLHtmlElement, SCRIPT: HTMLScriptElement, IFRAME: HTMLIFrameElement };
@@ -207,17 +451,17 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
     const T = String(tagName).toUpperCase();
     const el = new (TAGS[T] || HTMLUnknownElement)();
     Object.assign(st(el), { tag: T, attrs: {} });
-    def(el, 'style', {});
+    def(el, 'style', newStyle());
     if (T === 'CANVAS') {
       // getContext на прототипе — «родной»; для конкретного холста отдаём контекст по типу
       const ctxs = {};
       Object.defineProperty(el, 'getContext', { value: native(function getContext(kind) {
         kind = String(kind);
-        if (/^(experimental-)?webgl$/.test(kind)) {
-          if (!ctxs.gl) { ctxs.gl = Object.create(WebGLRenderingContext.prototype); S.set(ctxs.gl, { canvas: el }); }
-          return ctxs.gl;
+        if (/^(experimental-)?webgl$/.test(kind)) return ctxs.gl ||= newGL(el);
+        if (kind === '2d') {
+          if (!ctxs.c2d) { ctxs.c2d = Object.create(CanvasRenderingContext2D.prototype); S.set(ctxs.c2d, { canvas: el }); st(el).c2d = ctxs.c2d; }
+          return ctxs.c2d;
         }
-        if (kind === '2d') return ctxs.c2d ||= Object.create(CanvasRenderingContext2D.prototype);
         return null;
       }), configurable: true, writable: true, enumerable: false });
       el.width = 300; el.height = 150;
@@ -291,6 +535,96 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
   getter(NavigatorUAData.prototype, 'brands', () => E.brands.map(([brand, version]) => ({ brand, version })));
   getter(NavigatorUAData.prototype, 'mobile', () => false);
   getter(NavigatorUAData.prototype, 'platform', () => E.uaPlatform);
+  const major = (E.userAgent.match(/Chrome\/(\d+)/) || [])[1] || '0';
+  const fullOf = (brand, v) => /Not.A.Brand/.test(brand) ? v + '.0.0.0'
+    : brand === 'Chromium' ? (E.chromiumFullVersion || major + '.0.0.0') : (E.fullVersion || major + '.0.0.0');
+  def(NavigatorUAData.prototype, 'getHighEntropyValues', native(function getHighEntropyValues(hints) {
+    const all = {
+      architecture: 'x86', bitness: '64', model: '', platformVersion: E.platformVersion, wow64: false,
+      uaFullVersion: E.fullVersion || major + '.0.0.0', formFactors: ['Desktop'],
+      fullVersionList: E.brands.map(([brand, v]) => ({ brand, version: fullOf(brand, v) })),
+    };
+    const out = { brands: E.brands.map(([brand, version]) => ({ brand, version })), mobile: false, platform: E.uaPlatform };
+    for (const h of Array.from(hints || [])) if (h in all) out[h] = all[h];
+    return Promise.resolve(out);
+  }));
+  // ── WebGPU: адаптер той же видеокарты, что в WebGL ─────────────────────
+  class GPU {}
+  class GPUAdapter {}
+  class GPUAdapterInfo {}
+  const gpu = Object.create(GPU.prototype);
+  def(GPU.prototype, 'requestAdapter', native(function requestAdapter() {
+    return new Promise(r => timers.setTimeout(() => {
+      const a = Object.create(GPUAdapter.prototype), i = Object.create(GPUAdapterInfo.prototype);
+      Object.assign(i, { vendor: E.gpuVendor, architecture: E.gpuArch, device: '', description: '' });
+      def(a, 'info', i); def(a, 'isFallbackAdapter', false);
+      r(a);
+    }, 15 + Math.random() * 40));
+  }));
+  def(GPU.prototype, 'getPreferredCanvasFormat', native(function getPreferredCanvasFormat() { return 'bgra8unorm'; }));
+  // ── speechSynthesis: список голосов приходит асинхронно (voiceschanged) ─
+  class SpeechSynthesis extends EventTarget {}
+  class SpeechSynthesisVoice {}
+  const speechSynthesis = Object.create(SpeechSynthesis.prototype);
+  S.set(speechSynthesis, { listeners: {} });
+  def(speechSynthesis, 'onvoiceschanged', null);
+  const GOOGLE = ['Deutsch', 'US English', 'UK English Female', 'UK English Male', 'español', 'español de Estados Unidos',
+    'français', 'हिन्दी', 'Bahasa Indonesia', 'italiano', '日本語', '한국의', 'Nederlands', 'polski',
+    'português do Brasil', 'русский', '普通话（中国大陆）', '粤語（香港）', '國語（臺灣）'];
+  const LOCAL = ['David', 'Zira', 'Mark', 'Hazel', 'George', 'Irina', 'Pavel', 'Hedda', 'Katja', 'Stefan'];
+  let voices = null;
+  const makeVoices = () => {
+    const [total, google] = E.voices, out = [];
+    const mk = (name, lang, local) => { const v = Object.create(SpeechSynthesisVoice.prototype);
+      Object.assign(v, { voiceURI: name, name, lang, localService: local, default: out.length === 0 }); out.push(v); };
+    const online = total - google - Math.min(total - google, 4);
+    for (let i = 0; i < total - google - online; i++) mk('Microsoft ' + LOCAL[i % LOCAL.length] + ' - ' + E.language, E.language, true);
+    for (let i = 0; i < online; i++) mk('Microsoft Voice' + i + ' Online (Natural)', 'en-US', false);
+    for (let i = 0; i < google; i++) mk('Google ' + GOOGLE[i % GOOGLE.length], 'en-US', false);
+    return out;
+  };
+  def(SpeechSynthesis.prototype, 'getVoices', native(function getVoices() {
+    if (voices === null) {
+      voices = [];
+      timers.setTimeout(() => { voices = makeVoices(); speechSynthesis.dispatchEvent(new Event('voiceschanged')); },
+                        40 + Math.random() * 120);
+    }
+    return voices.slice();
+  }));
+  for (const k of ['speak', 'cancel', 'pause', 'resume']) def(SpeechSynthesis.prototype, k, native(function () {}));
+  // ── Worker из blob: код исполняется в отдельном контексте «WorkerGlobalScope» ─
+  class Blob {
+    constructor(parts, opts) { S.set(this, { text: Array.from(parts || []).map(String).join(''), type: String((opts && opts.type) || '') }); }
+    get size() { return st(this).text.length; }
+    get type() { return st(this).type; }
+  }
+  const blobs = new Map();
+  class URL {
+    constructor(u) { def(this, 'href', String(u)); }
+    toString() { return this.href; }
+  }
+  def(URL, 'createObjectURL', native(function createObjectURL(b) {
+    const u = 'blob:null/' + host.uuid(); blobs.set(u, b); return u;
+  }));
+  def(URL, 'revokeObjectURL', native(function revokeObjectURL(u) { blobs.delete(String(u)); }));
+  class Worker extends EventTarget {
+    constructor(url) {
+      super();
+      const b = blobs.get(String(url));
+      def(this, 'onmessage', null); def(this, 'onerror', null);
+      const self = this;
+      timers.setTimeout(() => {
+        if (st(self).dead) return;
+        let data;
+        try { data = host.runWorker(b ? st(b).text : ''); } catch (e) { data = undefined; }
+        const ev = new Event(data === undefined ? 'error' : 'message');
+        if (data !== undefined) def(ev, 'data', JSON.parse(data));
+        self.dispatchEvent(ev);
+      }, 30 + Math.random() * 60);
+    }
+  }
+  def(Worker.prototype, 'terminate', native(function terminate() {}));
+  def(Worker.prototype, 'postMessage', native(function postMessage() {}));
   const permissions = Object.create(Permissions.prototype);
   def(Permissions.prototype, 'query', native(function query() { return Promise.resolve({ state: 'prompt' }); }));
   const navigator = Object.create(Navigator.prototype);
@@ -301,7 +635,7 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
     language: () => E.language, languages: () => E.languages.slice(), onLine: () => true, cookieEnabled: () => true,
     hardwareConcurrency: () => E.hardwareConcurrency, deviceMemory: () => E.deviceMemory, maxTouchPoints: () => 0,
     webdriver: () => false, pdfViewerEnabled: () => true, doNotTrack: () => null,
-    plugins: () => pluginArray, mimeTypes: () => mimeArray, userAgentData: () => uaData, permissions: () => permissions,
+    plugins: () => pluginArray, mimeTypes: () => mimeArray, userAgentData: () => uaData, permissions: () => permissions, gpu: () => gpu,
   };
   for (const [k, fn] of Object.entries(NAV)) getter(Navigator.prototype, k, fn);
 
@@ -328,12 +662,15 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
   const own = {
     window: G, self: G, top: parent, parent, frames: G, document, navigator, screen, location, origin: 'null',
     chrome: { app: { isInstalled: false }, runtime: {} },
-    devicePixelRatio: 1, outerWidth: E.outer[0], outerHeight: E.outer[1], innerWidth: E.inner[0], innerHeight: E.inner[1],
-    screenX: 0, screenY: 0, scrollX: 0, scrollY: 0, isSecureContext: false, onload: null, name: '', length: 0, closed: false,
+    devicePixelRatio: E.dpr, outerWidth: E.outer[0], outerHeight: E.outer[1], innerWidth: E.iframe[0], innerHeight: E.iframe[1],
+    screenX: 0, screenY: 0, scrollX: 0, scrollY: 0, isSecureContext: true, onload: null, name: '', length: 0, closed: false,
     EventTarget, Event, CustomEvent, Node, Text, Element, HTMLElement, HTMLDivElement, HTMLSpanElement, HTMLBodyElement,
     HTMLHeadElement, HTMLHtmlElement, HTMLScriptElement, HTMLIFrameElement, HTMLUnknownElement, HTMLCanvasElement,
     WebGLRenderingContext, CanvasRenderingContext2D, Document, HTMLDocument: Document, MimeType, MimeTypeArray, Plugin,
     PluginArray, Navigator, Screen, Permissions, NavigatorUAData, Window, Performance,
+    HTMLMediaElement, HTMLAudioElement, HTMLVideoElement, CSSStyleDeclaration, WebGLShader, ImageData, TextMetrics,
+    OffscreenCanvas, GPU, GPUAdapter, GPUAdapterInfo, SpeechSynthesis, SpeechSynthesisVoice, Blob, URL, Worker,
+    getComputedStyle, matchMedia, speechSynthesis,
     setTimeout: native(timers.setTimeout), clearTimeout: native(timers.clearTimeout),
     setInterval: native(timers.setInterval), clearInterval: native(timers.clearInterval),
     console: { log() {}, info() {}, warn() {}, error() {}, debug() {} },
@@ -341,13 +678,84 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
     performance,
   };
   for (const [k, v] of Object.entries(own)) def(G, k, v);
-  for (const C of [Navigator, Screen, Permissions, MimeType, MimeTypeArray, Plugin, PluginArray, NavigatorUAData, Window, Document,
-                   Performance]) {
-    // настоящие конструкторы этих интерфейсов недоступны напрямую
-    Object.defineProperty(C.prototype, 'constructor', { value: C, writable: true, configurable: true });
+  // constructor — последним свойством прототипа, как у интерфейсов Chrome (иначе Object.getOwnPropertyNames
+  // выдаёт, что геттеры navigator дописаны позже)
+  for (const C of [EventTarget, Event, CustomEvent, Node, Text, Element, HTMLElement, HTMLDivElement, HTMLSpanElement,
+                   HTMLBodyElement, HTMLHeadElement, HTMLHtmlElement, HTMLScriptElement, HTMLIFrameElement, HTMLUnknownElement,
+                   HTMLMediaElement, HTMLAudioElement, HTMLVideoElement, HTMLCanvasElement, WebGLRenderingContext,
+                   CanvasRenderingContext2D, CSSStyleDeclaration, Document, MimeType, MimeTypeArray, Plugin, PluginArray,
+                   Navigator, Screen, Permissions, NavigatorUAData, Window, Performance, GPU, GPUAdapter, SpeechSynthesis,
+                   SpeechSynthesisVoice, OffscreenCanvas, Blob, URL, Worker]) {
+    delete C.prototype.constructor;
+    Object.defineProperty(C.prototype, 'constructor', { value: C, writable: true, configurable: true, enumerable: false });
   }
+  for (const [C, n] of [[HTMLMediaElement, 'HTMLMediaElement'], [HTMLAudioElement, 'HTMLAudioElement'],
+      [HTMLVideoElement, 'HTMLVideoElement'], [CSSStyleDeclaration, 'CSSStyleDeclaration'], [WebGLShader, 'WebGLShader'],
+      [ImageData, 'ImageData'], [TextMetrics, 'TextMetrics'], [OffscreenCanvas, 'OffscreenCanvas'], [GPU, 'GPU'],
+      [GPUAdapter, 'GPUAdapter'], [GPUAdapterInfo, 'GPUAdapterInfo'], [SpeechSynthesis, 'SpeechSynthesis'],
+      [SpeechSynthesisVoice, 'SpeechSynthesisVoice'], [Blob, 'Blob'], [URL, 'URL'], [Worker, 'Worker']]) tag(C, n);
+  // событие load от «браузера» — доверенное (isTrusted: true)
+  return function fireLoad() {
+    const ev = new Event('load');
+    TRUSTED.add(ev);
+    if (typeof G.onload === 'function') G.onload(ev);
+  };
   void illegal;
 })`;
+
+// ── помощники снаружи контекста: PNG, хэш, uuid, Worker ─────────────────────
+const CRC_TABLE = (() => { const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c; }
+  return t; })();
+function crc32(buf) { let c = -1; for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; }
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+  const td = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td));
+  return Buffer.concat([len, td, crc]);
+}
+/** RGBA -> PNG base64 (фильтр Sub по строкам + zlib, как у Skia). */
+function png(w, h, rgba) {
+  const stride = w * 4, raw = Buffer.alloc((stride + 1) * h);
+  for (let y = 0; y < h; y++) {
+    raw[y * (stride + 1)] = 1;
+    for (let x = 0; x < stride; x++) {
+      const cur = rgba[y * stride + x], left = x >= 4 ? rgba[y * stride + x - 4] : 0;
+      raw[y * (stride + 1) + 1 + x] = (cur - left) & 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw, { level: 6 })), pngChunk('IEND', Buffer.alloc(0))]).toString('base64');
+}
+
+function makeHost(E, timeoutMs) {
+  return {
+    png,
+    hash: (str) => crypto.createHash('sha256').update(String(str)).digest().readUInt32BE(0),
+    uuid: () => crypto.randomUUID(),
+    // blob-воркер: свой глобальный объект как у WorkerGlobalScope (navigator без userAgentData — так в
+    // sandbox-iframe с opaque origin), тот же Intl (часовой пояс) и та же видеокарта через OffscreenCanvas
+    runWorker: (src) => {
+      let out;
+      const wctx = vm.createContext({}, { name: 'worker', codeGeneration: { strings: false, wasm: false } });
+      wctx.navigator = { userAgent: E.userAgent, platform: E.platform, language: E.language, languages: E.languages.slice(),
+                         hardwareConcurrency: E.hardwareConcurrency, deviceMemory: E.deviceMemory, onLine: true,
+                         appVersion: E.userAgent.replace(/^Mozilla\//, ''), vendor: 'Google Inc.' };
+      const gl = {
+        getExtension: (n) => n === 'WEBGL_debug_renderer_info' ? { UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246 }
+          : n === 'WEBGL_lose_context' ? { loseContext() {}, restoreContext() {} } : null,
+        getParameter: (p) => p === 0x9246 ? E.webglRenderer : p === 0x9245 ? E.webglVendor : null,
+      };
+      wctx.OffscreenCanvas = class OffscreenCanvas { getContext(k) { return /webgl/.test(String(k)) ? gl : null; } };
+      wctx.postMessage = (m) => { out = JSON.stringify(m); };
+      wctx.self = wctx;
+      vm.runInContext(String(src), wctx, { filename: 'blob:null', timeout: Math.min(timeoutMs, 3000) });
+      return out;
+    },
+  };
+}
 
 /** Исполнить instrumentation-скрипт и вернуть {result} | {blocked} | {timeout}. */
 function runInstrumentation(code, envOverrides = {}, timeoutMs = 20000) {
@@ -387,11 +795,14 @@ function runInstrumentation(code, envOverrides = {}, timeoutMs = 20000) {
 
     const ctx = vm.createContext({}, { name: 'about:srcdoc', codeGeneration: { strings: true, wasm: false } });
     const opts = { filename: 'about:srcdoc', timeout: timeoutMs };
-    vm.runInContext(PRELUDE, ctx, { filename: 'about:blank' })(E, sink, timers, FONT_WIDTHS, DEFAULT_FONT_WIDTH);
+    const fonts = E.fontWidths || FONT_WIDTHS;
+    const defaultFont = fonts._default !== undefined ? fonts._default : DEFAULT_FONT_WIDTH;
+    const fireLoad = vm.runInContext(PRELUDE, ctx, { filename: 'about:blank' })(
+      E, sink, timers, fonts, defaultFont, makeHost(E, timeoutMs));
     try {
       vm.runInContext(code, ctx, opts);
       // onload — из микрозадачи контекста: в стеке не будет кадров Node (vm, timers)
-      vm.runInContext('Promise.resolve().then(() => { if (typeof onload === "function") onload(new Event("load")); })', ctx, opts);
+      vm.runInContext('Promise.resolve()', ctx, opts).then(fireLoad);
     } catch (e) {
       finish({ timeout: true, error: String(e) });
     }

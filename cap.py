@@ -77,6 +77,8 @@ def _browser_env(session):
     langs = [part.split(";")[0].strip() for part in (h.get("Accept-Language") or "").split(",") if part.strip()]
     if langs:
         env["language"], env["languages"] = langs[0], langs
+    # устройство аккаунта (экран, ядра, GPU, голоса, ...) и часовой пояс прокси — siwe_login.page_profile
+    env.update({k: v for k, v in (getattr(session, "fp", None) or {}).items() if v is not None})
     return env
 
 

@@ -6,8 +6,6 @@ Sign-In With Ethereum (nonce -> personal_sign -> verify), exactly mirroring
 the flow captured from the live site's network tab.
 """
 
-import hashlib
-import random
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -21,6 +19,7 @@ from eth_account.messages import encode_defunct
 
 import cap
 import config
+import fingerprint
 
 Account.enable_unaudited_hdwallet_features()
 
@@ -52,10 +51,8 @@ GREASE_ORDERS = [(0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0
 
 
 def chrome_now() -> int:
-    """Today's stable Chrome major, counted from a known release (no network call)."""
-    major, date = config.CHROME_RELEASE
-    since = datetime.now(timezone.utc) - datetime.fromisoformat(date).replace(tzinfo=timezone.utc)
-    return major + max(0, since.days) // 28
+    """Today's stable Chrome major: from the official release list (cached a day), else counted from a date."""
+    return fingerprint.chrome_now()
 
 
 def sec_ch_ua(brand: str, v: int) -> str:
@@ -67,18 +64,27 @@ def sec_ch_ua(brand: str, v: int) -> str:
     return ", ".join(f'"{b}";v="{ver}"' for b, ver in slots)
 
 
-def browser(address: str) -> dict:
+def browser(address: str, country: str = None) -> dict:
     """The wallet's own browser (Chrome or Edge on Windows), the same on every run: drawn from the address.
-    Most are on the latest version, some a version or two behind; it updates with time like a real one."""
-    r = random.Random(int.from_bytes(hashlib.sha256(f"browser:{address.lower()}".encode()).digest()[:8], "big"))
-    edge = r.random() < config.EDGE_SHARE
-    v = chrome_now() - r.choice(config.CHROME_LAG)
-    lang = r.choice(config.LANGS)
+    Most are on the latest version, some a version or two behind; it updates with time like a real one.
+    The language follows the proxy's country when it is known (fingerprint.language)."""
+    edge = fingerprint.is_edge(address)
+    v = fingerprint.browser_major(address)
     ua = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v}.0.0.0 Safari/537.36"
     if edge:
         ua += f" Edg/{v}.0.0.0"
     return {"User-Agent": ua, "Sec-CH-UA": sec_ch_ua("Microsoft Edge" if edge else "Google Chrome", v),
-            "Accept-Language": lang}
+            "Accept-Language": fingerprint.language(address, country)}
+
+
+def page_profile(address: str, tz: str = None) -> dict:
+    """What the captcha's instrumentation script sees besides the headers: the device + full versions + tz."""
+    edge = fingerprint.is_edge(address)
+    v = fingerprint.browser_major(address)
+    chromium = fingerprint.full_version("chrome", v, address)
+    return {**fingerprint.device(address), "timeZone": tz,
+            "fullVersion": fingerprint.full_version("edge", v, address) if edge else chromium,
+            "chromiumFullVersion": chromium}
 
 
 class BrowserSession(requests.Session):
@@ -107,6 +113,7 @@ class SiweSession:
         self.session = BrowserSession()
         self.account = None
         self.address = None
+        self.geo = None
 
     def _log(self, msg: str):
         if self.verbose:
@@ -135,16 +142,23 @@ class SiweSession:
         self.session.proxies.update(proxies)
         self.session.headers.update(config.BROWSER_HEADERS)
         self.session.headers.update(browser(self.address))
+        self.session.fp = page_profile(self.address)   # cap.py reads it; tz/language set by _verify_proxy
 
     def _verify_proxy(self):
         """Confirm outbound traffic is actually routed through the proxy before touching the target.
         Deliberately lets the raw requests exception propagate (ProxyError/ConnectionError/Timeout)
         so callers like mass_login.py can detect a dead proxy and swap it — never falls back to a
         direct connection itself."""
-        resp = self.session.get("https://api.ipify.org?format=json", timeout=config.API_TIMEOUT)
-        resp.raise_for_status()
-        exit_ip = resp.json().get("ip")
-        self._log(f"  Proxy exit IP: {exit_ip}")
+        g = fingerprint.geo(self.session)   # exit IP + country + timezone in one request
+        if g is None:   # geo service answered nonsense: plain IP check as before, no geo
+            resp = self.session.get("https://api.ipify.org?format=json", timeout=config.API_TIMEOUT)
+            resp.raise_for_status()
+            g = {"ip": resp.json().get("ip"), "country": None, "tz": None}
+        self.geo = g
+        # the browser of someone sitting behind this IP: its language and time zone
+        self.session.headers["Accept-Language"] = fingerprint.language(self.address, g["country"])
+        self.session.fp["timeZone"] = g["tz"]
+        self._log(f"  Proxy exit IP: {g['ip']} ({g['country'] or '?'}, {g['tz'] or '?'})")
 
     def _get_nonce(self) -> tuple[str, str]:
         """(nonce, адрес для сообщения). Сервер возвращает и адрес — фронтенд подписывает именно его."""
