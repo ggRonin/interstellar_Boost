@@ -37,11 +37,16 @@ class CaptchaError(RuntimeError):
     pass
 
 
+def _site(session):
+    """Сайт, на котором «стоит» виджет: session.site (discover.py) или interstellar по умолчанию."""
+    return getattr(session, "site", None) or config.BASE_URL
+
+
 def _cap_headers(session):
-    """Заголовки fetch() виджета: запрос с interstellar.dachain.io на cap.dachain.tech (другой сайт)."""
+    """Заголовки fetch() виджета: запрос с сайта (interstellar / discover) на cap.dachain.tech (другой сайт)."""
     return {
-        "Origin": config.BASE_URL,
-        "Referer": f"{config.BASE_URL}/",
+        "Origin": _site(session),
+        "Referer": f"{_site(session)}/",
         "Accept": "*/*",
         "Sec-Fetch-Site": "cross-site",
         "Sec-Fetch-Mode": "cors",
@@ -56,7 +61,7 @@ def _hashwx_wasm(session):
     global _wasm_b64
     with _wasm_lock:
         if _wasm_b64 is None:
-            r = session.get(config.CAP_HASHWX_URL, timeout=config.API_TIMEOUT,
+            r = session.get(f"{_site(session)}/cap/hashwx.wasm", timeout=config.API_TIMEOUT,
                             headers={"Accept": "*/*", "Sec-Fetch-Dest": "empty"})
             r.raise_for_status()
             if r.content[:4] != b"\0asm":

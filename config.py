@@ -124,6 +124,20 @@ GAME_NET_CHECK_HOSTS = [    # связь есть, если ответил лю�
 GAME_NET_TIMEOUT = 6        # с на одну прямую проверку
 GAME_NET_WAIT_SEC = 900     # как часто перепроверять связь, пока интернета нет (на паузе) — 15 минут
 
+# --- DAC Discover (discover.py): мини-игры discover.dachain.io + бейджи ---
+# Аккаунты — из того же источника, что login_wallets.py (SOURCE выше), с теми же прокси и отпечатками.
+DISCOVER_THREADS = 20      # сколько аккаунтов одновременно (почти всё время ждут сервер — можно больше)
+DISCOVER_ACCOUNTS = []     # [] — все; иначе позиции в Accounts.txt / Boost.txt (с 1), напр. [4, 5, 6]
+DISCOVER_GAMES = []        # [] — все живые игры, для которых есть решатель; иначе список slug, напр. ["hashfall"]
+DISCOVER_PLAY = 3          # 3 — каждый запуск тратить ВСЕ дневные раунды во всех играх (достижения + очки сезона);
+                           # 2 — тратить дневные раунды, только пока у игры есть невзятые достижения;
+                           # 1 — только пройти каждую игру (одна победа + финальный вопрос = Myth-бейдж)
+DISCOVER_BADGES = 1        # 1 — забирать все готовые бейджи (soulbound NFT в DAC, нужен привязанный X на Interstellar)
+DISCOVER_NOISE = "standard"   # шум в играх с настройкой noise: low не засчитывает часть достижений
+DISCOVER_SESSIONS_FILE = "discover_sessions.json"   # куки сессий Discover (адрес -> куки), не публиковать
+DISCOVER_ANSWERS_FILE = "discover_answers.json"     # выученные правильные ответы на финальные вопросы игр
+DISCOVER_RESULTS_FILE = "discover_results.jsonl"    # итоги всех прогонов в одном файле (хранятся 30 дней)
+
 BOOST_FILE = "Boost.txt"
 PROXY_FILE = "Proxy.txt"
 CODES_FILE = "code.txt"   # Boost.py: неиспользованные launch-коды, по одному на строку

@@ -14,7 +14,8 @@ Source of wallets — config.SOURCE:
   Proxy.txt, up to MAX_PROXY_ATTEMPTS. A taken proxy is deleted from Proxy.txt for good and
   written into the account's line right away.
 - Every launch processes ALL wallets again (login + open daily crates);
-  results go to a new wallet_login_results_<YYYYmmdd_HHMMSS>.jsonl per run.
+  results go to one file, wallet_login_results.jsonl (RESULTS_KEEP_DAYS days kept); an account done
+  today is skipped when the run is started again the same day.
 - Sessions are kept in Accounts.txt, one account per line:
       seed word seed word ...,user:pass@host:port,name=value; name=value
   (seed, proxy, session-cookie token). If the token is still valid the account
@@ -47,7 +48,7 @@ Account.enable_unaudited_hdwallet_features()
 WALLET_FILE = "Wallet.txt"
 ACCOUNTS_FILE = "Accounts.txt"
 # Fresh results file per launch -> every run processes all wallets again.
-RESULTS_FILE = f"wallet_login_results_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
+RESULTS_FILE = "wallet_login_results.jsonl"
 
 CRATES_ENDPOINT = f"{config.API_BASE}/crates/"
 DAILY_OPEN_ENDPOINT = f"{config.API_BASE}/crates/daily/open/"
@@ -245,17 +246,38 @@ class ProxyPool:
             return len(self._pool)
 
 
+RESULTS_KEEP_DAYS = 30       # the results file keeps this many days of records (older ones are dropped at start)
+
+
+def trim_results(path, days=RESULTS_KEEP_DAYS):
+    """One results file for every run: drop the records older than `days` (and ones without a time)."""
+    if not os.path.exists(path):
+        return
+    cutoff = time.time() - days * 86400
+    keep = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                if json.loads(line).get("at", 0) >= cutoff:
+                    keep.append(line.rstrip("\n"))
+            except ValueError:
+                pass
+    write_lines(path, keep)
+
 class Results:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.done = set()
+        self.done = set()                  # accounts done today (local date): a re-run the same day skips them
+        trim_results(path)
+        today = time.strftime("%Y-%m-%d")
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 for line in f:
                     try:
                         rec = json.loads(line)
-                        if rec.get("ok") and rec.get("address"):
+                        if rec.get("ok") and rec.get("address") and \
+                                time.strftime("%Y-%m-%d", time.localtime(rec.get("at", 0))) == today:
                             self.done.add(rec["address"].lower())
                     except Exception:
                         pass
@@ -264,6 +286,7 @@ class Results:
         return bool(addr) and addr.lower() in self.done
 
     def write(self, rec):
+        rec = {"at": int(time.time()), **rec}
         with self.lock:
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")

@@ -23,3 +23,11 @@ venv/
 browser_versions.json
 task_backoff.json
 Token.txt
+
+# discover.py: сессии Discover (куки = доступ к аккаунту) и кэш модулей симуляции сайта
+discover_sessions.json
+discover_sims/
+discover_seeds.json
+
+# discover.py: выученные ответы (рабочий файл, ответы есть и в коде)
+discover_answers.json
