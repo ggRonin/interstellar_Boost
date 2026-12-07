@@ -28,6 +28,7 @@ DISCOVER_PLAY: 3 — every run spends all the daily Rounds of every Game (achiev
 Games without a solver here are skipped (listed in the log): a new Game needs its solver first.
 """
 
+import itertools
 import json
 import os
 import random
@@ -756,10 +757,16 @@ UNITS_PER_ROUND = {"byte-angler": 5, "nonce-dice": 10}   # daily units spent ins
 
 def sim_mode(r):
     """Nonce Dice: a pool wins far more blocks (any member's HIT) and wins the player's own HITs just as solo
-    does; solo only for the "Solo hero" achievement once a block has been won."""
+    does; solo only for the "Solo hero" achievement once a block has been won.
+    Teleport Relay: "daredevil" (fast sends only, ~1 mission in 5 stays perfect) for the first mission of the day
+    while that achievement is missing; otherwise checked sends (2 QE each, ~9 missions in 10 won)."""
+    earned = {a["id"] for a in r.detail.get("achievements") or [] if a.get("earned")}
+    if r.slug == "teleport-relay":
+        lim = (r.detail.get("limits_left") or [{}])[0]
+        first_today = lim.get("left") is not None and lim.get("left") >= lim.get("limit", 0)
+        return "daredevil" if "daredevil" not in earned and first_today else "checked"
     if r.slug != "nonce-dice":
         return None
-    earned = {a["id"] for a in r.detail.get("achievements") or [] if a.get("earned")}
     return "solo" if "first-block" in earned and "solo-hero" not in earned else "pool"    # Games whose daily limit counts units inside a Round (casts of a trip)
 
 
@@ -876,7 +883,40 @@ def play_sim(r):
     r.claim = claim     # a sim Round has no verdict until the server's replay: ours stands for it meanwhile
 
 
+def byzantine_bus(r):
+    """7 nodes, exactly 2 liars, quorum 5. An honest node votes the truth (or gives no reply) to everyone, so with
+    5+ YES votes at least 3 honest nodes said YES: the block is valid -> commit; fewer YES -> reject. Always right.
+    Liars: every pair of nodes (and both truths) is tested against the votes and the echoes (what node j heard
+    from node i: two honest nodes must agree); a node is flagged only when it is a liar in every pair that fits,
+    so a flag is never wrong ("Clean record"); both found = "Sharp eye"."""
+    p = r.public
+    nodes, quorum, k = p["nodes"], p["quorum"], p["traitor_count"]
+    votes = p["votes"]
+    yes = sum(v == "yes" for v in votes)
+    decision = "commit" if yes >= quorum else "reject"
+    fits = []
+    for liars in itertools.combinations(range(nodes), k):
+        bad = set(liars)
+        for truth in ("yes", "no"):
+            if any(i not in bad and votes[i] not in (truth, "none") for i in range(nodes)):
+                continue
+            if any(i not in bad and e["from"] not in bad and e.get("said") not in (votes[i], "none", None)
+                   and votes[i] != "none" for i in range(nodes) for e in p["echoes"][i]):
+                continue
+            seen = {x.get("node"): x.get("result") for x in p.get("inspections") or []}
+            if any(seen.get(i) == ("liar" if i not in bad else "honest") for i in range(nodes)):
+                continue
+            fits.append(bad)
+    flags = sorted(set.intersection(*fits))[:p.get("max_flags", k)] if fits else []
+    if not p.get("done"):
+        pause(THINK_GAP)
+        r.step({"kind": "verdict", "flags": flags, "decision": decision})
+    r.submit({"flags": flags, "decision": decision})
+
+
 SOLVERS = {
+    "byzantine-bus": byzantine_bus,
+    "teleport-relay": play_sim,
     "spot-the-fake": spot_the_fake,
     "hashfall": hashfall,
     "frostline": frostline,
@@ -892,7 +932,7 @@ SOLVERS = {
     "nonce-dice": play_sim,
     "once": once,
 }
-EXTRAS_QE = {"proof-cave": 25, "seal-desk": 5}      # QE loaded per Round on top of the Entry (unused QE comes back)
+EXTRAS_QE = {"proof-cave": 25, "seal-desk": 5, "teleport-relay": 10}      # QE loaded per Round on top of the Entry (unused QE comes back)
 
 
 # ---------------------------------------------------------------- one Game

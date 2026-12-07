@@ -313,7 +313,44 @@ function nonceDice(st, bal) {
   return { inputs, acts, view };
 }
 
-const STRATEGIES = { 'nonce-dice': nonceDice, 'mempool-rush': mempoolRush, 'byte-angler': byteAngler, 'collapse-bricks': collapseBricks, 'cryo-keeper': cryoKeeper, 'twin-pins': twinPins,
+function teleportRelay(st, bal, n) {
+  // Segment n: B corrects teleport n-1 by the bits it received (known once the segment's seed is out), then A
+  // sends teleport n. A checked send (2 QE) catches a single flipped bit on the bus; a fast send lets 15% per bit
+  // through. Mode "daredevil" (the "fast sends only" achievement): fast sends while the mission can still be
+  // perfect, checked ones once it cannot. The correction table is never opened ("No table").
+  const PAULI = { '00': 'I', '01': 'X', '10': 'Z', '11': 'ZX' };
+  const W = ['I', 'X', 'Z', 'ZX'];
+  const T = st.teleports;
+  const fid = (x, c) => (x.fidelities ? x.fidelities[W.indexOf(c)] : null);
+  const view = { fidelity: T.map((x) => (x.fidelity === null ? null : Math.round(x.fidelity * 1000) / 10)),
+    sends: T.map((x) => x.sent), over: st.over };
+  if (st.over) return { inputs: [], view };
+  const inputs = [];
+  let t = rnd(15, 30);
+  const prev = n >= 1 ? T[n - 1] : null;
+  let prevFid = prev ? prev.fidelity : null;
+  if (prev && prev.correction === null && prev.bits_received) {
+    const c = PAULI[`${prev.bits_received[0]}${prev.bits_received[1]}`];
+    inputs.push({ correct: c, tick: t });
+    prevFid = fid(prev, c);
+    view.fidelity[n - 1] = prevFid === null ? null : Math.round(prevFid * 1000) / 10;
+    t += rnd(10, 20);
+  }
+  const cur = T[n];
+  if (n >= bal.teleports || !cur || cur.sent !== null) return { inputs, view };
+  const before = (req.acts || []).find((a) => a.action_id === 'checked-send');   // paid before a break
+  if (before) {
+    const tick = Number.isInteger(before.tick) ? before.tick : t;
+    return { inputs: [...inputs.filter((x) => x.tick <= tick), { tick, action_id: 'checked-send', n: before.n }], view };
+  }
+  const perfect = bal.perfect_fidelity_bp / 1e4;
+  const stillPerfect = T.slice(0, n).every((x, i) => x.sent === 'fast' && (i === n - 1 ? prevFid : x.fidelity) > perfect);
+  t += rnd(5, 15);
+  if (req.mode === 'daredevil' && stillPerfect) return { inputs: [...inputs, { send: true, tick: t }], view };
+  return { inputs, act: { action_id: 'checked-send', tick: t }, view };
+}
+
+const STRATEGIES = { 'teleport-relay': teleportRelay, 'nonce-dice': nonceDice, 'mempool-rush': mempoolRush, 'byte-angler': byteAngler, 'collapse-bricks': collapseBricks, 'cryo-keeper': cryoKeeper, 'twin-pins': twinPins,
   'contract-vault': contractVault };
 
 const strategy = STRATEGIES[req.slug];
