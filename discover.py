@@ -1127,7 +1127,12 @@ def play_game(ds, slug, intro, out):
     left = rounds_left(detail)
     if completed and (PLAY == 1 or (PLAY == 2 and not todo)):
         out["skip"] = "done"
+        if PLAY == 2:
+            say(ds, f"{slug}: ✔ fully closed (game + all achievements) — skipping")
         return out
+    if PLAY == 2:
+        out["todo"] = todo if completed else ["game"] + todo
+        say(ds, f"{slug}: still to do — {', '.join(out['todo'])}")
     if left <= 0:
         out["skip"] = "no rounds left today"
         return out
@@ -1295,7 +1300,10 @@ def _describe(res):
     if not res.get("ok"):
         return f"FAIL {res.get('error')}"
     parts = [f"{res.get('via')}✓"]
-    for slug, g in (res.get("games") or {}).items():
+    gs = res.get("games") or {}
+    if PLAY == 2 and gs:
+        parts.append(f"closed {sum(g.get('skip') == 'done' for g in gs.values())}/{len(gs)}")
+    for slug, g in gs.items():
         played = g["won"] + g["lost"]
         if not played and not g.get("error"):
             if g.get("closed_now"):
