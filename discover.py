@@ -914,7 +914,33 @@ def byzantine_bus(r):
     r.submit({"flags": flags, "decision": decision})
 
 
+SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def bad_dice(r):
+    """Two ECDSA (secp256k1) signatures share r = the same nonce k: k = (z1 - z2) / (s1 - s2) and the key
+    d = (s1*k - z1) / r (mod n). The key is checked against the board's public key (a low-s normalised s is
+    tried negated too). Typed by hand with the nonce: no guided steps, Hint, More or Tool -> "Pen and Paper",
+    "Bad Dice", "Five Keys"."""
+    from eth_keys import keys
+    p, n = r.public, SECP256K1_N
+    z1, z2 = (int(h, 16) for h in p["message_hashes"])
+    rr, s1, s2 = int(p["r"], 16), int(p["s1"], 16), int(p["s2"], 16)
+    for a, b in ((s1, s2), (s1, n - s2), (n - s1, s2), (n - s1, n - s2)):
+        if (a - b) % n == 0:
+            continue
+        k = (z1 - z2) * pow(a - b, -1, n) % n
+        d = (a * k - z1) * pow(rr, -1, n) % n
+        if d and keys.PrivateKey(d.to_bytes(32, "big")).public_key.to_compressed_bytes().hex() == p["public_key"].lower():
+            break
+    else:
+        raise DiscoverError("NO_KEY", "the signatures give no key matching the public key")
+    pause((8, 20))     # typing two 64-digit numbers takes a while
+    r.submit({"private_key": f"{d:064x}", "nonce": f"{k:064x}"})
+
+
 SOLVERS = {
+    "bad-dice-stolen-key": bad_dice,
     "byzantine-bus": byzantine_bus,
     "teleport-relay": play_sim,
     "spot-the-fake": spot_the_fake,
