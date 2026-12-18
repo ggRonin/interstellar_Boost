@@ -28,6 +28,10 @@ DISCOVER_PLAY: 3 — every run spends all the daily Rounds of every Game (achiev
 Games without a solver here are skipped (listed in the log): a new Game needs its solver first.
 """
 
+if __name__ == "__main__":   # before the other imports: a new version may need new packages
+    import update
+    update.start()
+
 import itertools
 import json
 import os

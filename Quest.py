@@ -31,6 +31,10 @@
          .venv\\Scripts\\python.exe Quest.py --check    — один раз показать статус, ничего не делая
 """
 
+if __name__ == "__main__":   # before the other imports: a new version may need new packages
+    import update
+    update.start()
+
 import json
 import os
 import random

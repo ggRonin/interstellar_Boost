@@ -20,6 +20,9 @@ SIWE_EXPIRATION_MINUTES = 10
 
 API_TIMEOUT = 20
 
+# 1 — при запуске любого модуля сверять версию с GitHub: есть новее — сначала обновиться, потом начать работу
+AUTO_UPDATE = 1
+
 # Капча Cap.js (cap.dachain.tech): нужна на POST /auth/siwe/ (заголовок X-Captcha-Token).
 # Решается локально в Node (cap_solver.js), без браузера и без платных сервисов.
 CAP_ENDPOINT = "https://cap.dachain.tech/74e539aa4f/"

@@ -35,6 +35,10 @@ in answer to an announced sentinel strike, and the bus hunt (defend neighbours, 
 Not automated: forks, network assault, re-tape-out / packages (Quest.py), thrones (on-chain DACC payment).
 """
 
+if __name__ == "__main__":   # before the other imports: a new version may need new packages
+    import update
+    update.start()
+
 import json
 import math
 import os

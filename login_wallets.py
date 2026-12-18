@@ -24,6 +24,10 @@ Source of wallets — config.SOURCE:
   only the seed: the proxy is then taken from Proxy.txt and saved with the session.
 """
 
+if __name__ == "__main__":   # before the other imports: a new version may need new packages
+    import update
+    update.start()
+
 import json
 import os
 import random

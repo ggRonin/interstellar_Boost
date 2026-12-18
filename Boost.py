@@ -22,6 +22,10 @@ GET /launch/codes/ -> {"admitted": bool, "codes": [{"index", "code", "redeemed"}
   dead proxy, locked out, ...) and dropped for good once it admitted a wallet or turned out dead.
 """
 
+if __name__ == "__main__":   # before the other imports: a new version may need new packages
+    import update
+    update.start()
+
 import os
 import random
 import re
