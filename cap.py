@@ -37,6 +37,10 @@ class CaptchaError(RuntimeError):
     pass
 
 
+class CaptchaUnsupported(CaptchaError):
+    """Новая Cap ("behavior": true) следит за вводом человека на странице: запросами её не пройти."""
+
+
 def _site(session):
     """Сайт, на котором «стоит» виджет: session.site (discover.py) или interstellar по умолчанию."""
     return getattr(session, "site", None) or config.BASE_URL
@@ -133,6 +137,9 @@ def _solve_once(session):
     solutions = _run_solver(ch["challenges"], _hashwx_wasm(session), _browser_env(session))
     bad = [s for s in solutions if s.get("blocked") or s.get("timeout")]
     if bad:
+        if ch.get("behavior"):
+            raise CaptchaUnsupported("капча сайта (Cap с проверкой поведения) решателю не поддаётся; войти можно "
+                                     "через готовую сессию из браузера: import_session.py")
         # виджет в этом случае тоже не получает токен; повторяем с новой задачей
         raise CaptchaError(f"instrumentation не пройдена: {bad[0]}")
 
@@ -156,6 +163,8 @@ def solve(session):
     for _ in range(max(1, config.CAP_ATTEMPTS)):
         try:
             return _solve_once(session)
+        except CaptchaUnsupported:
+            raise           # вторая попытка лишь зря загрузит процессор
         except CaptchaError as e:
             last = e
     raise last

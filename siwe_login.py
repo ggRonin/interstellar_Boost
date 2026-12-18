@@ -6,6 +6,7 @@ Sign-In With Ethereum (nonce -> personal_sign -> verify), exactly mirroring
 the flow captured from the live site's network tab.
 """
 
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -87,9 +88,26 @@ def page_profile(address: str, tz: str = None) -> dict:
             "chromiumFullVersion": chromium}
 
 
+SESSION_OVER = ("NOT_AUTHENTICATED", "SESSION_EXPIRED")   # the site's own words: sign in again
+
+
+def check_message(message: str, domain: str, address: str):
+    """Sign only a login to this very site with this very wallet: the text (or parts of it) comes from the server."""
+    lines = message.split("\n")
+    if lines[0] != f"{domain} wants you to sign in with your Ethereum account:":
+        raise RuntimeError(f"not signed: the message is not for {domain}: {lines[0][:100]!r}")
+    if len(lines) < 2 or lines[1].lower() != address.lower():
+        raise RuntimeError("not signed: the message is for another wallet")
+
+
 class BrowserSession(requests.Session):
     """curl_cffi session that sends requests like the site's fetch() in Chrome: TLS/HTTP2 of
-    config.IMPERSONATE, Chrome's header order, Content-Type and Origin only on requests with a body."""
+    config.IMPERSONATE, Chrome's header order, Content-Type and Origin only on requests with a body.
+    Non-GET requests to the account's own site carry the current CSRF cookie in X-CSRFToken (no cookie yet ->
+    it is fetched first); other hosts (the captcha server) never get it."""
+
+    site = config.BASE_URL                          # discover.py: its own site
+    csrf_url = f"{config.API_BASE}/auth/csrf/"      # a GET that sets the csrftoken cookie
 
     def __init__(self):
         super().__init__(impersonate=config.IMPERSONATE, default_headers=False,
@@ -98,6 +116,12 @@ class BrowserSession(requests.Session):
     def request(self, method, url, headers=None, **kw):
         if method.upper() not in ("GET", "HEAD"):
             headers = {**config.BODY_HEADERS, **(headers or {})}
+            if url.startswith(self.site + "/"):
+                if not self.cookies.get("csrftoken"):
+                    super().request("GET", self.csrf_url, timeout=config.API_TIMEOUT)
+                headers = {k: v for k, v in headers.items() if k.lower() != "x-csrftoken"}
+                if self.cookies.get("csrftoken"):
+                    headers["X-CSRFToken"] = self.cookies.get("csrftoken")
         kw.setdefault("accept_encoding", "gzip, deflate, br, zstd")
         return super().request(method, url, headers=headers, **kw)
 
@@ -114,6 +138,7 @@ class SiweSession:
         self.account = None
         self.address = None
         self.geo = None
+        self.me = None          # /auth/me/ of a resumed session
 
     def _log(self, msg: str):
         if self.verbose:
@@ -171,7 +196,10 @@ class SiweSession:
         data = resp.json()
         if not data.get("success"):
             raise RuntimeError(f"Nonce request failed: {data}")
-        return data["data"]["nonce"], data["data"].get("account") or self.address
+        nonce, address = str(data["data"]["nonce"]), data["data"].get("account") or self.address
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", nonce):   # a line break could add lines to the signed text
+            raise RuntimeError(f"not signed: strange nonce {nonce[:60]!r}")
+        return nonce, address
 
     def _build_message(self, nonce: str, address: str) -> str:
         now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -199,10 +227,7 @@ class SiweSession:
         return "0x" + signed.signature.hex().removeprefix("0x")
 
     def _verify_siwe(self, message: str, signature: str, captcha_token: str) -> dict:
-        headers = {"X-Captcha-Token": captcha_token}
-        csrf = self.session.cookies.get("csrftoken")
-        if csrf:  # фронтенд шлёт X-CSRFToken во всех не-GET запросах, если кука есть
-            headers["X-CSRFToken"] = csrf
+        headers = {"X-Captcha-Token": captcha_token}   # X-CSRFToken добавляет BrowserSession
         resp = self.session.post(
             config.SIWE_ENDPOINT,
             json={"message": message, "signature": signature},
@@ -231,6 +256,7 @@ class SiweSession:
         self._log(f"  Nonce:   {nonce}")
 
         message = self._build_message(nonce, address)
+        check_message(message, config.SIWE_DOMAIN, self.address)
         signature = self._sign_message(message)
         self._log(f"  Signature: {signature[:20]}...")
 
@@ -256,7 +282,9 @@ class SiweSession:
 
     def resume(self, token: str):
         """Продолжить сохранённую сессию вместо SIWE-входа (без капчи).
-        Возвращает user из /auth/me/ или None, если сессия больше не действует."""
+        Возвращает user из /auth/me/ или None, если сайт сам сказал, что сессия закончилась.
+        Любой другой отказ (сбой, блокировка, лимит) — исключение: сессия может быть цела, а новый вход
+        требует капчу."""
         self._derive_account()
         self._setup_session()
         self._verify_proxy()
@@ -265,12 +293,18 @@ class SiweSession:
             if name:
                 self.session.cookies.set(name, value, domain=config.SIWE_DOMAIN)
         resp = self.session.get(config.ME_ENDPOINT, timeout=config.API_TIMEOUT)
-        if resp.status_code in (401, 403):
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        code = (data.get("error") or {}).get("code")
+        if resp.status_code == 401 or code in SESSION_OVER:
             return None
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("success") or not data.get("data"):
+        if resp.status_code != 200 or not data.get("success"):
+            raise RuntimeError(f"session not checked, kept: HTTP {resp.status_code} {code or ''}".rstrip())
+        if not data.get("data"):
             return None
-        user = data["data"].get("user") or {}   # /auth/me/: {"user": {...}, "qe_balance": ..., ...}
+        self.me = data["data"]
+        user = self.me.get("user") or {}   # /auth/me/: {"user": {...}, "qe_balance": ..., ...}
         self._log(f"  ✓ Session reused — user_id={user.get('id')}")
         return user

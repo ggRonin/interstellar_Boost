@@ -55,7 +55,7 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
 import cap
 import config
 from login_wallets import PROXY_FAIL_EXCEPTIONS, ProxyPool, internet_up, open_store, trim_results
-from siwe_login import SiweSession
+from siwe_login import SiweSession, check_message
 
 Account.enable_unaudited_hdwallet_features()
 
@@ -177,6 +177,7 @@ class DiscoverSession(SiweSession):
         super()._setup_session()
         self.session.headers["Referer"] = f"{SITE}/"
         self.session.site = SITE          # cap.py: the captcha widget sits on this site
+        self.session.csrf_url = f"{API}/me/"   # Discover has no /auth/csrf/: its page load sets the cookie here
 
     def proxy_alive(self):
         """Is the proxy itself fine? (then a timeout was the site being slow, not a dead proxy)"""
@@ -225,10 +226,7 @@ class DiscoverSession(SiweSession):
         is raised to process() which swaps it; an expired session raises SessionLost (sign in again)."""
         h = {"Referer": f"{SITE}{page}"}
         if method != "GET":
-            h["Origin"] = SITE
-            csrf = self.session.cookies.get("csrftoken")
-            if csrf:
-                h["X-CSRFToken"] = csrf
+            h["Origin"] = SITE            # X-CSRFToken is added by BrowserSession
             pause(ACTION_GAP)
         h.update(headers or {})
         busy = 0
@@ -279,6 +277,7 @@ class DiscoverSession(SiweSession):
         self.get("/me/")      # discover_device + csrftoken, as the page load does
         for i in range(CAPTCHA_RETRIES + 1):
             msg = self.post("/auth/siwe/message/", {"address": self.address})["message"]
+            check_message(msg, SITE.partition("://")[2], self.address)
             sig = "0x" + Account.sign_message(encode_defunct(text=msg), private_key=self.account.key) \
                 .signature.hex().removeprefix("0x")
             try:
@@ -1345,8 +1344,7 @@ def process(n, proxy, seed, address, token, pool, results, store):
             results.write(rec)
             return rec
         except SessionLost as e:   # the site ended the session mid-run: sign in again, same proxy
-            sessions.set(address.lower(), "")
-            relogins += 1
+            relogins += 1              # resume() checks the saved session again before a new login
             last_error = f"session lost: {e}"
             if relogins <= 2:
                 attempt -= 1

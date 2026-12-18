@@ -724,10 +724,7 @@ def process(idx, proxy, seed, address, token, pool, results, store):
                                proxy=proxy, verbose=False)
             user = siwe.resume(token) if token else None
             via, created = "token", False
-            if user is None:
-                if token:  # saved session expired -> drop it before trying a fresh login
-                    token = ""
-                    store.update(address, proxy, token)
+            if user is None:   # the old session stays in the file until the new one is there to replace it
                 r = login_retry(siwe)
                 user, via, created = r["user"], "login", r.get("created")
             token = siwe.cookie_string()
