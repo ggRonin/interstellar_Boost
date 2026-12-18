@@ -34,7 +34,7 @@ from eth_account import Account
 
 import cap
 import config
-from login_wallets import (PROXY_FAIL_EXCEPTIONS, WALLET_FILE, daily_checkin, do_quests, internet_up,
+from login_wallets import (PROXY_FAIL_EXCEPTIONS, WALLET_FILE, ProxyPool, daily_checkin, do_quests, file_lock, internet_up,
                            mint_badges, write_lines)
 from siwe_login import SiweSession
 
@@ -81,7 +81,8 @@ def fetch_codes(session):
 
 
 class CodeStore:
-    """code.txt: unspent launch codes, one per line; thread-safe, rewritten atomically.
+    """code.txt: unspent launch codes, one per line; safe between threads and between running bots: every
+    change reads the file again under its lock and rewrites it atomically.
 
     `held` counts codes taken by wallets that are still being registered: each of them may bring
     3 new codes, so take() waits for those instead of giving up on an empty file."""
@@ -90,26 +91,25 @@ class CodeStore:
         self.path = path
         self.lock = threading.Condition()
         self.held = 0
-        self.codes = []
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    c = line.strip()
-                    if c and c not in self.codes:
-                        self.codes.append(c)
+
+    def _read(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                return list(dict.fromkeys(c for c in (l.strip() for l in f) if c))
+        except FileNotFoundError:
+            return []
 
     def sync(self, unspent, spent):
         """Adds unspent codes that are not in the file yet (codes already there are skipped),
         drops spent ones. Returns the number of codes added."""
-        with self.lock:
+        with self.lock, file_lock(self.path):
             spent = set(spent)
-            before = len(self.codes)
-            self.codes = [c for c in self.codes if c not in spent]
-            removed = before != len(self.codes)
-            added = [c for c in unspent if c not in self.codes]
-            self.codes.extend(added)
+            old = self._read()
+            codes = [c for c in old if c not in spent]
+            removed = len(codes) != len(old)
+            added = [c for c in unspent if c not in codes]
             if added or removed:
-                self._flush()
+                write_lines(self.path, codes + added)
             if added:
                 self.lock.notify_all()
             return len(added)
@@ -119,22 +119,24 @@ class CodeStore:
         waits while other wallets (not counting `own` codes held by the caller) are still being
         registered; None once nobody can bring new codes."""
         with self.lock:
-            while not self.codes and self.held - own > 0:
-                self.lock.wait()
-            if not self.codes:
-                return None
-            code = self.codes.pop(0)
-            self.held += 1
-            self._flush()
-            return code
+            while True:
+                with file_lock(self.path):
+                    codes = self._read()
+                    if codes:
+                        write_lines(self.path, codes[1:])
+                        self.held += 1
+                        return codes[0]
+                if self.held - own <= 0:
+                    return None
+                self.lock.wait(5)   # another bot may add codes too: it can not wake us, so look again
 
     def give_back(self, codes):
         """Puts taken codes the site did not use back at the head of the file (next to be taken)."""
-        with self.lock:
-            back = [c for c in dict.fromkeys(codes) if c not in self.codes]
+        with self.lock, file_lock(self.path):
+            old = self._read()
+            back = [c for c in dict.fromkeys(codes) if c not in old]
             if back:
-                self.codes = back + self.codes
-                self._flush()
+                write_lines(self.path, back + old)
                 self.lock.notify_all()
 
     def release(self, n):
@@ -146,10 +148,7 @@ class CodeStore:
 
     def count(self):
         with self.lock:
-            return len(self.codes)
-
-    def _flush(self):
-        write_lines(self.path, self.codes)
+            return len(self._read())
 
 
 def gate_code(code):
@@ -177,32 +176,6 @@ def _api(session, method, url, body=None, referer="/", captcha=False):
     if r.status_code not in (200, 201) or not b.get("success"):
         return False, (b.get("error") or {}).get("code", r.status_code)
     return True, b.get("data") or {}
-
-
-class ProxyPool:
-    """Spare proxies from Proxy.txt. A taken proxy is deleted from the file for good,
-    so the same one is never handed out twice (also across runs)."""
-
-    def __init__(self, path):
-        self.path = path
-        self.lock = threading.Lock()
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                self._pool = [l.strip() for l in f if l.strip()]
-        except FileNotFoundError:
-            self._pool = []
-
-    def take(self):
-        with self.lock:
-            if not self._pool:
-                return None
-            proxy = self._pool.pop(0)
-            write_lines(self.path, self._pool)
-            return proxy
-
-    def remaining(self):
-        with self.lock:
-            return len(self._pool)
 
 
 class KeySession(SiweSession):
@@ -471,6 +444,7 @@ class WalletFile:
             raise SystemExit(f"[!] {path} not found (format: seed,derivation path,private key,address,proxy)")
         self.path = path
         self.lock = threading.Lock()
+        self._addr_cache = {}
         with open(path, "r", encoding="utf-8") as f:
             self.lines = [l.rstrip("\r\n") for l in f]
         self.wallets = {}   # line index -> wallet dict
@@ -497,32 +471,50 @@ class WalletFile:
         return todo, done
 
     def mark_done(self, addr):
-        self._edit(addr, lambda i, f: f + ["done"] if f[-1].lower() != "done" else f)
+        self._edit(addr, lambda f: f + ["done"] if f[-1].lower() != "done" else f)
 
     def set_field(self, addr, name, value):
         """name: "proxy" | "token" - replaced in place, or inserted before a trailing "done"."""
-        def edit(i, f):
-            w = self.wallets[i]
-            j = w[name + "_idx"]
+        def edit(f):
+            j = _parse_wallet(f)[name + "_idx"]
             if j is None:
-                j = len(f) - (1 if f[-1].lower() == "done" else 0)
-                f.insert(j, value)
-                for k in ("proxy_idx", "token_idx"):   # fields after the insert point moved right
-                    if w[k] is not None and w[k] >= j:
-                        w[k] += 1
-                w[name + "_idx"] = j
+                f.insert(len(f) - (1 if f[-1].lower() == "done" else 0), value)
             else:
                 f[j] = value
-            w[name] = value
             return f
         self._edit(addr, edit)
+        for w in self.wallets.values():   # the dicts handed out by split()
+            if w["address"].lower() == addr.lower():
+                w[name] = value
+
+    def _line_addr(self, line):
+        """Lower-case address of a line, or None. Derived from the key / seed only once per wallet."""
+        fields = [p.strip() for p in line.split(",")]
+        for f in fields:
+            if ADDRESS_RE.match(f):
+                return f.lower()
+        ident = tuple(f for f in fields if "=" not in f and (KEY_RE.match(f) or f.startswith("m/") or " " in f))
+        if ident not in self._addr_cache:
+            w = _parse_wallet(fields) if ident else None
+            self._addr_cache[ident] = w["address"].lower() if w else None
+        return self._addr_cache[ident]
 
     def _edit(self, addr, edit):
-        with self.lock:
+        """Reads the file again and changes only this wallet's lines: another bot may have saved others."""
+        addr = addr.lower()
+        with self.lock, file_lock(self.path):
+            with open(self.path, "r", encoding="utf-8") as f:
+                lines = [l.rstrip("\r\n") for l in f]
+            new = None
+            for i, line in enumerate(lines):
+                if line.strip() and self._line_addr(line) == addr:
+                    new = lines[i] = ",".join(edit([p.strip() for p in line.split(",")]))
+            if new is None:
+                return
+            write_lines(self.path, lines)
             for i, w in self.wallets.items():
-                if w["address"].lower() == addr.lower():
-                    self.lines[i] = ",".join(edit(i, self._fields(i)))
-            write_lines(self.path, self.lines)
+                if w["address"].lower() == addr:
+                    self.lines[i] = new
 
 
 def run(codes_store):

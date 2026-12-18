@@ -30,6 +30,7 @@ import random
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from curl_cffi import requests
@@ -92,10 +93,40 @@ REPLACE_RETRIES = 50       # Windows: file briefly locked (antivirus, OneDrive, 
 REPLACE_DELAY = 0.2        # s between tries -> up to ~10 s
 
 
+@contextmanager
+def file_lock(path, timeout=60):
+    """Exclusive lock between processes (path + ".lock") for read-change-write of a file shared by the bots.
+    The system releases it when the process ends, so a crash leaves nothing locked."""
+    with open(path + ".lock", "a+b") as f:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"{path}: locked by another bot for more than {timeout}s")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def write_lines(path, lines):
     """Rewrites `path` atomically (temp file + os.replace). On Windows os.replace fails with
     PermissionError while another program holds the file open -> retry for a while."""
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"   # own name: bots may write at the same time
     with open(tmp, "w", encoding="utf-8") as f:
         for line in lines:
             f.write(line + "\n")
@@ -121,6 +152,8 @@ def _parse_line(line):
 
 class AccountStore:
     """address -> [seed, proxy, token]; every update rewrites Accounts.txt atomically.
+    An update reads the file again and changes only its own account, so the sessions and proxies saved
+    meanwhile by another running bot are kept.
     Only Accounts.txt is read: Wallet.txt belongs to Boost.py (other format, other derivation path)."""
 
     def __init__(self, accounts_path):
@@ -129,22 +162,29 @@ class AccountStore:
         self.rows = {}
         if not os.path.exists(accounts_path):
             raise SystemExit(f"[!] {accounts_path} not found (format: seed[,proxy[,session]])")
-        with open(accounts_path, "r", encoding="utf-8") as f:
-            for line in f:
-                parsed = _parse_line(line.strip()) if line.strip() else None
-                if not parsed:
-                    continue
-                seed, proxy, token = parsed
+        with file_lock(self.path):
+            for seed, proxy, token in self._read():
                 addr = Account.from_mnemonic(seed, account_path=config.DERIVATION_PATH).address
                 self.rows.setdefault(addr, [seed, proxy, token])
-        self._flush()
+            self._flush()
+
+    def _read(self):
+        with open(self.path, "r", encoding="utf-8") as f:
+            return [p for p in (_parse_line(l.strip()) for l in f if l.strip()) if p]
 
     def wallets(self):
         """[(index, proxy, seed, address, token)]"""
         return [(i, p, s, a, t) for i, (a, (s, p, t)) in enumerate(self.rows.items())]
 
     def update(self, addr, proxy, token):
-        with self.lock:
+        with self.lock, file_lock(self.path):
+            by_seed = {row[0]: row for row in self.rows.values()}
+            for seed, p, t in self._read():
+                if seed in by_seed:
+                    by_seed[seed][1:] = [p, t]
+                else:   # an account added to the file while the bot runs: keep its line
+                    new = Account.from_mnemonic(seed, account_path=config.DERIVATION_PATH).address
+                    self.rows.setdefault(new, [seed, p, t])
             self.rows[addr][1:] = [proxy, token]
             self._flush()
 
@@ -161,6 +201,8 @@ class BoostStore:
     Same role as AccountStore: the session token and a swapped proxy are written back into the
     wallet's own line ("token" / "proxy"), other fields are kept as they are. The file is big
     (thousands of wallets), so it is rewritten at most every BOOST_FLUSH_SECONDS and on close().
+    A rewrite reads the file again and changes only the wallets updated here since the last one, so what
+    another running bot saved meanwhile is kept.
     """
 
     def __init__(self, path):
@@ -169,28 +211,38 @@ class BoostStore:
         self.entries = []          # every line, in file order (unparsable lines kept as raw text)
         self.by_addr = {}          # address -> [entry indices] (duplicates updated together)
         self.order = []            # unique addresses, first occurrence order
+        self._seed_addr = {}       # seed -> address, for lines without "address"
+        self._pending = {}         # address -> (proxy, token) not written to the file yet
         with open(path, "r", encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
-                try:
-                    e = json.loads(line)
-                except ValueError:
+                e, addr = self._parse(line)
+                if e is None:
                     self.entries.append(line)
                     continue
-                if not isinstance(e, dict) or not e.get("seed_phrase"):
-                    self.entries.append(line)
-                    continue
-                addr = e.get("address") or Account.from_mnemonic(
-                    e["seed_phrase"], account_path=config.DERIVATION_PATH).address
                 if addr not in self.by_addr:
                     self.by_addr[addr] = []
                     self.order.append(addr)
                 self.by_addr[addr].append(len(self.entries))
                 self.entries.append(e)
-        self._dirty = False
         self._last_flush = time.monotonic()
+
+    def _parse(self, line):
+        """(entry, address), or (None, None) for a line that is not a wallet."""
+        try:
+            e = json.loads(line)
+        except ValueError:
+            return None, None
+        if not isinstance(e, dict) or not e.get("seed_phrase"):
+            return None, None
+        addr, seed = e.get("address"), e["seed_phrase"]
+        if not addr:
+            if seed not in self._seed_addr:
+                self._seed_addr[seed] = Account.from_mnemonic(seed, account_path=config.DERIVATION_PATH).address
+            addr = self._seed_addr[seed]
+        return e, addr
 
     def wallets(self):
         """[(index, proxy, seed, address, token)]"""
@@ -205,45 +257,55 @@ class BoostStore:
             for i in self.by_addr[addr]:
                 self.entries[i]["proxy"] = proxy
                 self.entries[i]["token"] = token
-            self._dirty = True
+            self._pending[addr] = (proxy, token)
             if time.monotonic() - self._last_flush >= config.BOOST_FLUSH_SECONDS:
                 self._flush()
 
     def _flush(self):
-        write_lines(self.path, [json.dumps(e) if isinstance(e, dict) else e for e in self.entries])
-        self._dirty = False
+        with file_lock(self.path):
+            with open(self.path, "r", encoding="utf-8-sig") as f:
+                lines = [l.strip() for l in f if l.strip()]
+            for i, line in enumerate(lines):
+                e, addr = self._parse(line)
+                if e is not None and addr in self._pending:
+                    e["proxy"], e["token"] = self._pending[addr]
+                    lines[i] = json.dumps(e)
+            write_lines(self.path, lines)
+        self._pending = {}
         self._last_flush = time.monotonic()
 
     def close(self):
         with self.lock:
-            if self._dirty:
+            if self._pending:
                 self._flush()
 
 
 class ProxyPool:
-    """Spare proxies from Proxy.txt. A taken proxy is deleted from the file for good,
-    so the same one is never handed out twice (also across runs and to Boost.py)."""
+    """Spare proxies from Proxy.txt. A taken proxy is deleted from the file for good, so the same one
+    is never handed out twice. The file is read again at every take: other bots may run at the same time."""
 
     def __init__(self, proxy_file):
         self.path = proxy_file
         self.lock = threading.Lock()
+
+    def _read(self):
         try:
-            with open(proxy_file, "r", encoding="utf-8") as f:
-                self._pool = [l.strip() for l in f if l.strip()]
+            with open(self.path, "r", encoding="utf-8") as f:
+                return [l.strip() for l in f if l.strip()]
         except FileNotFoundError:
-            self._pool = []
+            return []
 
     def take(self):
-        with self.lock:
-            if not self._pool:
+        with self.lock, file_lock(self.path):
+            pool = self._read()
+            if not pool:
                 return None
-            proxy = self._pool.pop(0)
-            write_lines(self.path, self._pool)
-            return proxy
+            write_lines(self.path, pool[1:])
+            return pool[0]
 
     def remaining(self):
         with self.lock:
-            return len(self._pool)
+            return len(self._read())
 
 
 RESULTS_KEEP_DAYS = 30       # the results file keeps this many days of records (older ones are dropped at start)
@@ -687,6 +749,10 @@ def process(idx, proxy, seed, address, token, pool, results, store):
             results.write(rec)
             return rec
         except PROXY_FAIL_EXCEPTIONS as e:
+            # no internet / DNS on this machine: not the proxy's fault, don't burn a spare
+            if "resolve proxy" in str(e).lower() or not internet_up():
+                last_error = f"net down, proxy kept: {e}"
+                break
             last_error = f"proxy dead ({attempt}/{config.MAX_PROXY_ATTEMPTS}): {e}"
             proxy = None   # next one from Proxy.txt at the top of the loop
             continue
