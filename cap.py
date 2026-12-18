@@ -37,10 +37,6 @@ class CaptchaError(RuntimeError):
     pass
 
 
-class CaptchaUnsupported(CaptchaError):
-    """Новая Cap ("behavior": true) следит за вводом человека на странице: запросами её не пройти."""
-
-
 def _site(session):
     """Сайт, на котором «стоит» виджет: session.site (discover.py) или interstellar по умолчанию."""
     return getattr(session, "site", None) or config.BASE_URL
@@ -95,12 +91,14 @@ def _sandbox_env():
     env = {}
     if os.name == "nt" and os.environ.get("SYSTEMROOT"):
         env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    if os.environ.get("CAP_DEBUG"):   # только отладочный дамп сообщений коллектора в stderr
+        env["CAP_DEBUG"] = os.environ["CAP_DEBUG"]
     return env
 
 
-def _run_solver(challenges, wasm_b64, env):
+def _run_solver(challenges, wasm_b64, env, behavior=False):
     node = shutil.which(config.CAP_NODE) or config.CAP_NODE
-    payload = json.dumps({"challenges": challenges, "hashwx": wasm_b64, "env": env})
+    payload = json.dumps({"challenges": challenges, "hashwx": wasm_b64, "env": env, "behavior": bool(behavior)})
     try:
         with _solver_slots:
             p = subprocess.run(
@@ -134,12 +132,10 @@ def _solve_once(session):
     if ch.get("error") or not ch.get("token") or not isinstance(ch.get("challenges"), list):
         raise CaptchaError(f"challenge: {ch.get('error') or ch}")
 
-    solutions = _run_solver(ch["challenges"], _hashwx_wasm(session), _browser_env(session))
+    solutions = _run_solver(ch["challenges"], _hashwx_wasm(session), _browser_env(session),
+                            behavior=bool(ch.get("behavior")))
     bad = [s for s in solutions if s.get("blocked") or s.get("timeout")]
     if bad:
-        if ch.get("behavior"):
-            raise CaptchaUnsupported("капча сайта (Cap с проверкой поведения) решателю не поддаётся; войти можно "
-                                     "через готовую сессию из браузера: import_session.py")
         # виджет в этом случае тоже не получает токен; повторяем с новой задачей
         raise CaptchaError(f"instrumentation не пройдена: {bad[0]}")
 
@@ -163,8 +159,6 @@ def solve(session):
     for _ in range(max(1, config.CAP_ATTEMPTS)):
         try:
             return _solve_once(session)
-        except CaptchaUnsupported:
-            raise           # вторая попытка лишь зря загрузит процессор
         except CaptchaError as e:
             last = e
     raise last

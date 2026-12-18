@@ -92,8 +92,10 @@ async function main() {
       solutions[i] = { nonce: solveHashwx(hx, ch.payload) };
     } else if (ch.protocol === 'instrumentation') {
       const code = zlib.inflateRawSync(Buffer.from(ch.payload.blob, 'base64')).toString('utf8');
-      const r = await runInstrumentation(code, input.env || {});
-      solutions[i] = r.timeout ? { timeout: true } : r.blocked ? { blocked: true } : { instr: r.result };
+      // behavior=true: скрипт просит «живое» действие; решатель сам доигрывает движения и нажатие
+      const r = await runInstrumentation(code, input.env || {}, 20000, { behavior: input.behavior === true });
+      // reason — почему скрипт сам прервал проверку (cap:error); без него — действительно истекло время
+      solutions[i] = r.timeout ? { timeout: true, ...(r.reason || r.error ? { reason: r.reason || r.error } : {}) } : r.blocked ? { blocked: true } : { instr: r.result };
     } else {
       throw new Error(`протокол ${ch.protocol} не поддерживается`);
     }

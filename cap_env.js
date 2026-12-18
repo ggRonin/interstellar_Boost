@@ -99,15 +99,24 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
     { get: nativeThis(function () { return this && this._ts !== undefined ? this._ts : 0; }),
       configurable: true, enumerable: true });
   // performance — экземпляр Performance, now() в прототипе (Reflect.apply(Performance.prototype.now, performance, []))
+  class EventCounts {}
+  def(EventCounts.prototype, 'get', nativeThis(function get(name) { return (st(this) || {})[name] || 0; }));
   class Performance {}
   def(Performance.prototype, 'now', native(() => timers.now()));
-  // srcdoc-iframe: записи навигации нет
-  def(Performance.prototype, 'getEntriesByType', native(function getEntriesByType() { return []; }));
+  // навигация как у Chrome по сети: протокол задан, байты переданы — не выглядит ботом
+  def(Performance.prototype, 'getEntriesByType', native(function getEntriesByType(type) {
+    if (String(type) !== 'navigation') return [];
+    return [{ entryType: 'navigation', nextHopProtocol: 'h2', transferSize: 4096,
+              encodedBodySize: 2048, decodedBodySize: 8192, deliveryType: '', workerStart: 0 }];
+  }));
   def(Performance.prototype, 'getEntriesByName', native(function getEntriesByName() { return []; }));
   def(Performance.prototype, 'getEntries', native(function getEntries() { return []; }));
   const performance = Object.create(Performance.prototype);
+  const performanceEventCounts = Object.create(EventCounts.prototype);
+  S.set(performanceEventCounts, { pointerdown: 3, pointerup: 3, click: 1, keydown: 0, mousemove: 12 });
   const timeOrigin = Date.now();
   Object.defineProperty(Performance.prototype, 'timeOrigin', { get: nativeThis(() => timeOrigin), configurable: true, enumerable: true });
+  Object.defineProperty(Performance.prototype, 'eventCounts', { get: nativeThis(() => performanceEventCounts), configurable: true, enumerable: true });
   class CustomEvent extends Event {
     constructor(type, init) { super(type, init); def(this, '_d', init && 'detail' in init ? init.detail : null); }
     get detail() { return this._d; }
@@ -625,6 +634,34 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
   }
   def(Worker.prototype, 'terminate', native(function terminate() {}));
   def(Worker.prototype, 'postMessage', native(function postMessage() {}));
+
+  // Наблюдатели и PointerEvent — виджет их заводит при старте observe-режима (behavior)
+  class IntersectionObserver {
+    constructor(cb) { S.set(this, { cb }); }
+    observe(el) {   // виджет сразу виден: сообщаем о пересечении
+      const s = st(this); if (!s) return;
+      const entry = { isIntersecting: true, intersectionRatio: 1, target: el, time: timers.now(),
+                      boundingClientRect: {}, intersectionRect: {}, rootBounds: null };
+      try { s.cb([entry], this); } catch (e) {}
+    }
+    unobserve() {} disconnect() {} takeRecords() { return []; }
+  }
+  class MutationObserver {
+    constructor(cb) { S.set(this, { cb }); }
+    observe() {} disconnect() {} takeRecords() { return []; }
+  }
+  class ResizeObserver {
+    constructor(cb) { S.set(this, { cb }); }
+    observe() {} unobserve() {} disconnect() {}
+  }
+  class PointerEvent extends Event {
+    constructor(type, init) { super(type, init); if (init) for (const k of Object.keys(init)) { try { def(this, k, init[k]); } catch (e) {} } }
+  }
+  class MouseEvent extends Event {
+    constructor(type, init) { super(type, init); if (init) for (const k of Object.keys(init)) { try { def(this, k, init[k]); } catch (e) {} } }
+  }
+  const TextEncoder = host.TextEncoder, TextDecoder = host.TextDecoder;
+
   const permissions = Object.create(Permissions.prototype);
   def(Permissions.prototype, 'query', native(function query() { return Promise.resolve({ state: 'prompt' }); }));
   const navigator = Object.create(Navigator.prototype);
@@ -655,7 +692,9 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
   // ── window ──────────────────────────────────────────────────────────────
   S.set(G, { listeners: {} });
   Object.setPrototypeOf(G, Window.prototype);
-  const parent = {};
+  // Для behavior окно НЕ изолированное: parent === window (как у виджета в своём же документе),
+  // иначе скрипт считает кадр изолированным (iso=1) и не отдаёт трассу поведения (instr_isolated).
+  const parent = E.capTarget ? G : {};
   def(parent, 'postMessage', native(function postMessage(msg) { sink(JSON.stringify(msg)); }));
   const location = { href: 'about:srcdoc', origin: 'null', protocol: 'about:', host: '', hostname: '', pathname: 'srcdoc', search: '', hash: '' };
   const enc = s => String(s);
@@ -667,10 +706,13 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
     EventTarget, Event, CustomEvent, Node, Text, Element, HTMLElement, HTMLDivElement, HTMLSpanElement, HTMLBodyElement,
     HTMLHeadElement, HTMLHtmlElement, HTMLScriptElement, HTMLIFrameElement, HTMLUnknownElement, HTMLCanvasElement,
     WebGLRenderingContext, CanvasRenderingContext2D, Document, HTMLDocument: Document, MimeType, MimeTypeArray, Plugin,
-    PluginArray, Navigator, Screen, Permissions, NavigatorUAData, Window, Performance,
+    PluginArray, Navigator, Screen, Permissions, NavigatorUAData, Window, Performance, EventCounts,
     HTMLMediaElement, HTMLAudioElement, HTMLVideoElement, CSSStyleDeclaration, WebGLShader, ImageData, TextMetrics,
     OffscreenCanvas, GPU, GPUAdapter, GPUAdapterInfo, SpeechSynthesis, SpeechSynthesisVoice, Blob, URL, Worker,
+    IntersectionObserver, MutationObserver, ResizeObserver, PointerEvent, MouseEvent, TextEncoder, TextDecoder,
     getComputedStyle, matchMedia, speechSynthesis,
+    getSelection: native(function getSelection() { return null; }),
+    structuredClone: native(host.structuredClone),
     setTimeout: native(timers.setTimeout), clearTimeout: native(timers.clearTimeout),
     setInterval: native(timers.setInterval), clearInterval: native(timers.clearInterval),
     console: { log() {}, info() {}, warn() {}, error() {}, debug() {} },
@@ -694,6 +736,28 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
       [ImageData, 'ImageData'], [TextMetrics, 'TextMetrics'], [OffscreenCanvas, 'OffscreenCanvas'], [GPU, 'GPU'],
       [GPUAdapter, 'GPUAdapter'], [GPUAdapterInfo, 'GPUAdapterInfo'], [SpeechSynthesis, 'SpeechSynthesis'],
       [SpeechSynthesisVoice, 'SpeechSynthesisVoice'], [Blob, 'Blob'], [URL, 'URL'], [Worker, 'Worker']]) tag(C, n);
+  // ── цель виджета для проверки поведения (behavior) ───────────────────────
+  // Коллектор ищет активацию так: frameElement.getRootNode().querySelector(".captcha-trigger").
+  // Отдаём настоящий элемент с заданным прямоугольником; снаружи шлём на него синтетические
+  // «живые» события указателя (их isTrusted/координаты/время — поля, которые мы задаём сами).
+  if (E.capTarget) {
+    const box = E.capTarget;
+    const trg = make('div');
+    trg.setAttribute('class', 'captcha-trigger');
+    def(trg, 'getBoundingClientRect', native(function getBoundingClientRect() {
+      return { x: box.left, y: box.top, left: box.left, top: box.top, width: box.width, height: box.height,
+               right: box.left + box.width, bottom: box.top + box.height };
+    }));
+    body.appendChild(trg);
+    const root = { nodeType: 11, host: trg,
+      querySelector: native(function querySelector(sel) { return sel === '.captcha-trigger' ? trg : null; }),
+      querySelectorAll: native(function querySelectorAll() { return []; }) };
+    const frameEl = make('iframe');
+    def(frameEl, 'getRootNode', native(function getRootNode() { return root; }));
+    def(G, 'frameElement', frameEl);
+    def(G, '__capTarget', trg);   // чтобы инъекция снаружи достала ту же цель, что видит коллектор
+  }
+
   // событие load от «браузера» — доверенное (isTrusted: true)
   return function fireLoad() {
     const ev = new Event('load');
@@ -733,6 +797,8 @@ function png(w, h, rgba) {
 function makeHost(E, timeoutMs) {
   return {
     png,
+    TextEncoder, TextDecoder,   // из Node: в vm-контексте их нет
+    structuredClone: (v) => structuredClone(v),
     hash: (str) => crypto.createHash('sha256').update(String(str)).digest().readUInt32BE(0),
     uuid: () => crypto.randomUUID(),
     // blob-воркер: свой глобальный объект как у WorkerGlobalScope (navigator без userAgentData — так в
@@ -757,11 +823,55 @@ function makeHost(E, timeoutMs) {
   };
 }
 
-/** Исполнить instrumentation-скрипт и вернуть {result} | {blocked} | {timeout}. */
-function runInstrumentation(code, envOverrides = {}, timeoutMs = 20000) {
+// JS, который снаружи «проигрывает» человека на цели виджета: ведёт курсор изогнутой кривой с
+// переменной скоростью и дрожанием, делает живое нажатие, затем шлёт окну cap:finalize. Коллектор
+// записывает эти события (их isTrusted/координаты/время — поля, которые мы задаём) в трассу поведения.
+function behaviorInjection(nonce) {
+  return `(function(){
+  var W=window, P=parent, trg=W.__capTarget;
+  if(!trg){ W.dispatchEvent({type:"message",source:P,data:{type:"cap:finalize",nonce:${JSON.stringify(nonce)}}}); return; }
+  function rnd(a,b){return a+Math.random()*(b-a);}
+  function bz(p0,p1,p2,p3,t){var u=1-t;return [u*u*u*p0[0]+3*u*u*t*p1[0]+3*u*t*t*p2[0]+t*t*t*p3[0],u*u*u*p0[1]+3*u*u*t*p1[1]+3*u*t*t*p2[1]+t*t*t*p3[1]];}
+  function ev(type,ts,extra){var e={type:type,isTrusted:true,timeStamp:ts,_ts:ts,composedPath:function(){return [];},getCoalescedEvents:function(){return [this];}};if(extra)for(var k in extra)e[k]=extra[k];return e;}
+  var b=trg.getBoundingClientRect();
+  var tx=b.left+b.width*rnd(0.2,0.45), ty=b.top+b.height*rnd(0.35,0.6);   // не в центр
+  var x0=rnd(60,Math.max(80,b.left-40)), y0=rnd(40,Math.max(60,b.top-40));
+  var c1=[x0+(tx-x0)*0.3+rnd(-70,70), y0+(ty-y0)*0.3+rnd(-70,70)];
+  var c2=[x0+(tx-x0)*0.7+rnd(-70,70), y0+(ty-y0)*0.7+rnd(-70,70)];
+  var steps=24+(Math.random()*10|0);
+  var t=performance.now()+rnd(120,260), lastXY=[x0,y0];
+  for(var i=1;i<=steps;i++){
+    var tt=i/steps; tt=tt*tt*(3-2*tt);
+    var pt=bz([x0,y0],c1,c2,[tx,ty],tt);
+    var x=pt[0]+rnd(-1.5,1.5), y=pt[1]+rnd(-1.5,1.5);
+    t+=rnd(7,18); lastXY=[x,y];
+    W.dispatchEvent(ev("pointermove",t,{clientX:x,clientY:y,screenX:x+rnd(4,12),screenY:y+rnd(64,90),pointerType:"mouse",pointerId:1,button:-1,buttons:0,pressure:0,width:1,height:1}));
+  }
+  var ax=tx+rnd(-1,1), ay=ty+rnd(-1,1);
+  t+=rnd(70,150);
+  var down=ev("pointerdown",t,{clientX:ax,clientY:ay,screenX:ax+8,screenY:ay+74,pointerType:"mouse",pointerId:1,button:0,buttons:1,pressure:0.5,width:1,height:1});
+  W.dispatchEvent(down); trg.dispatchEvent(down);
+  var up=t+rnd(55,115);
+  var pu=ev("pointerup",up,{clientX:ax,clientY:ay,screenX:ax+8,screenY:ay+74,pointerType:"mouse",pointerId:1,button:0,buttons:0,pressure:0,width:1,height:1});
+  trg.dispatchEvent(pu);
+  var ck=ev("click",up+rnd(0.2,2),{clientX:ax,clientY:ay,screenX:ax+8,screenY:ay+74,button:0,detail:1});
+  trg.dispatchEvent(ck);
+  W.dispatchEvent({type:"message",source:P,data:{type:"cap:finalize",nonce:${JSON.stringify(nonce)}}});
+})()`;
+}
+
+/** Исполнить instrumentation-скрипт и вернуть {result} | {blocked} | {timeout}.
+ *  При behavior=true скрипт отдаёт ранний результат и ждёт cap:finalize: мы доигрываем человека
+ *  на цели виджета и шлём finalize, чтобы коллектор отдал трассу поведения. */
+function runInstrumentation(code, envOverrides = {}, timeoutMs = 20000, { behavior = false } = {}) {
+  const DBG = !!process.env.CAP_DEBUG;
   const E = { ...DEFAULT_ENV, ...envOverrides };
+  if (behavior && !E.capTarget) {   // куда «нажимать»: виджет примерно по центру окна
+    const iw = E.inner[0], ih = E.inner[1];
+    E.capTarget = { left: Math.round(iw * 0.4), top: Math.round(ih * 0.42), width: 260, height: 64 };
+  }
   return new Promise((resolve) => {
-    let done = false;
+    let done = false, nonce = null, finalized = false;
     const pending = new Set();
     const finish = (r) => {
       if (done) return;
@@ -772,13 +882,32 @@ function runInstrumentation(code, envOverrides = {}, timeoutMs = 20000) {
     };
     const guard = setTimeout(() => finish({ timeout: true }), timeoutMs);
 
+    // Доиграть человека и отправить finalize — в макрозадаче, когда коллектор уже ждёт cap:finalize
+    const drive = () => {
+      if (finalized) return;
+      finalized = true;
+      const t = setTimeout(() => {
+        pending.delete(t);
+        if (done) return;
+        try {
+          vm.runInContext(behavior ? behaviorInjection(nonce)
+            : 'window.dispatchEvent({type:"message",source:parent,data:{type:"cap:finalize",nonce:' + JSON.stringify(nonce) + '}})',
+            ctx, { filename: 'about:srcdoc' });
+        } catch (e) { finish({ timeout: true, error: String(e) }); }
+      }, 0);
+      pending.add(t);
+    };
+
     const sink = (json) => {
       let msg;
       try { msg = JSON.parse(json); } catch { return; }
+      if (DBG) process.stderr.write('[cap:sink] ' + String(json).slice(0, 400) + '\n');
+      if (msg && msg.type === 'cap:ready') { nonce = msg.nonce; return; }
       if (!msg || msg.type !== 'cap:instr') {
-        if (msg && msg.type === 'cap:error') finish({ timeout: true });
+        if (msg && msg.type === 'cap:error') finish({ timeout: true, reason: String(msg.reason || 'cap:error').slice(0, 80) });
         return;
       }
+      if (msg.early) { if (msg.nonce) nonce = msg.nonce; return drive(); }   // ждём финальный результат
       if (msg.blocked) return finish({ blocked: true });
       if (!msg.result) return finish({ timeout: true });
       finish({ result: { ...msg.result, vp: [E.inner[0], E.inner[1]] } });
