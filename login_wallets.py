@@ -349,6 +349,9 @@ class Results:
                         pass
 
     def is_done(self, addr):
+        # SKIP_DONE_TODAY=0 -> never skip: every run re-checks each account against the server
+        if not getattr(config, "SKIP_DONE_TODAY", 1):
+            return False
         return bool(addr) and addr.lower() in self.done
 
     def write(self, rec):
