@@ -698,7 +698,33 @@ const PRELUDE = String.raw`(function (E, sink, timers, fontWidths, defaultFontWi
   def(parent, 'postMessage', native(function postMessage(msg) { sink(JSON.stringify(msg)); }));
   const location = { href: 'about:srcdoc', origin: 'null', protocol: 'about:', host: '', hostname: '', pathname: 'srcdoc', search: '', hash: '' };
   const enc = s => String(s);
+  // window.crypto: скрипт капчи берёт getRandomValues (nonce для своего ChaCha20). Даём настоящий CSPRNG
+  // Node и браузероподобные subtle/randomUUID; метки — как у Crypto/SubtleCrypto в Chrome.
+  const subtle = {};
+  def(subtle, Symbol.toStringTag, 'SubtleCrypto');
+  def(subtle, 'digest', native(function digest(algo, data) {
+    const name = (typeof algo === 'string' ? algo : algo && algo.name) || 'SHA-256';
+    const map = { 'SHA-1': 'sha1', 'SHA-256': 'sha256', 'SHA-384': 'sha384', 'SHA-512': 'sha512' };
+    const view = data && data.buffer ? new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength)
+                                     : new Uint8Array(data);
+    const out = host.digest(map[String(name).toUpperCase()] || 'sha256', view);
+    const ab = new ArrayBuffer(out.length);
+    new Uint8Array(ab).set(out);
+    return Promise.resolve(ab);
+  }));
+  const crypto = {};
+  def(crypto, Symbol.toStringTag, 'Crypto');
+  def(crypto, 'subtle', subtle);
+  def(crypto, 'getRandomValues', native(function getRandomValues(arr) {
+    if (!arr || arr.byteLength === undefined) throw new TypeError("Failed to execute 'getRandomValues'");
+    const b = host.randomBytes(arr.byteLength);
+    const bytes = new Uint8Array(arr.buffer, arr.byteOffset || 0, arr.byteLength);
+    bytes.set(b);
+    return arr;
+  }));
+  def(crypto, 'randomUUID', native(function randomUUID() { return host.uuid(); }));
   const own = {
+    crypto,
     window: G, self: G, top: parent, parent, frames: G, document, navigator, screen, location, origin: 'null',
     chrome: { app: { isInstalled: false }, runtime: {} },
     devicePixelRatio: E.dpr, outerWidth: E.outer[0], outerHeight: E.outer[1], innerWidth: E.iframe[0], innerHeight: E.iframe[1],
@@ -801,6 +827,8 @@ function makeHost(E, timeoutMs) {
     structuredClone: (v) => structuredClone(v),
     hash: (str) => crypto.createHash('sha256').update(String(str)).digest().readUInt32BE(0),
     uuid: () => crypto.randomUUID(),
+    randomBytes: (n) => crypto.randomBytes(n),   // window.crypto.getRandomValues: тот же CSPRNG, что в браузере
+    digest: (algo, buf) => crypto.createHash(algo).update(Buffer.from(buf)).digest(),
     // blob-воркер: свой глобальный объект как у WorkerGlobalScope (navigator без userAgentData — так в
     // sandbox-iframe с opaque origin), тот же Intl (часовой пояс) и та же видеокарта через OffscreenCanvas
     runWorker: (src) => {
