@@ -839,9 +839,11 @@ def run(store, source):
 
     todo = [w for w in wallets if not results.is_done(w[3])]
     random.shuffle(todo)   # a different order every run, not the file order
-    with_token = sum(1 for w in todo if w[4])
+    with_token = sum(1 for w in wallets if w[4])
+    done_today = len(wallets) - len(todo)
     print(f"[*] {len(wallets)} accounts in {source} ({with_token} with saved session)")
-    print(f"[*] {len(todo)} to process -> results in {RESULTS_FILE}")
+    print(f"[*] {len(todo)} to process -> results in {RESULTS_FILE}"
+          + (f" ({done_today} already done today)" if done_today else ""))
     print(f"[*] {pool.remaining()} spare proxies | {config.NUM_THREADS} workers\n")
 
     ok = fail = done = 0
